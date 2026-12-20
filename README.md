@@ -24,7 +24,7 @@ playback code in the app at all, nothing leaves your machine, and the temporary 
 
 <img src="preview.png" alt="Resonance Lab report: pitch over time across three pitch zones, pitch distribution histogram and voice range stats" width="100%" />
 
-<p align="center"><sub>Example report (rendered from a synthetic demo voice).</sub></p>
+<p align="center"><sub>Example report — an 8-second recording.</sub></p>
 
 ## Features
 
