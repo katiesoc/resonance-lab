@@ -2,31 +2,32 @@
 
 :root,
 [data-theme="dark"] {
-  --bg: #0b0e15;
-  --card: #121826;
-  --card2: #0d121c;
-  --border: #222b40;
-  --grid: #1d2639;
-  --text: #f3f6fc;
-  --text2: #a4b2ca;
-  --muted: #6f7f9b;
-  --accent: #3fe0c5;
-  --on-accent: #04231d;
-  --accent-hover: #66e9d4;
-  --btn-bg: #182036;
-  --btn-hover: #212c49;
-  --btn-text: #e6edf9;
-  --chip-bg: #141b2b;
-  --sel-bg: #2a3859;
-  --ok: #5fe3c4;
-  --err: #ff8d8d;
-  --err-bg: rgba(255, 141, 141, 0.08);
-  --ring: rgba(63, 224, 197, 0.16);
+  /* AMOLED: true black background, neutral graphite surfaces, white text */
+  --bg: #000000;
+  --card: #0a0a0a;
+  --card2: #050505;
+  --border: #1f1f1f;
+  --grid: #161616;
+  --text: #ffffff;
+  --text2: #b3b3b3;
+  --muted: #787878;
+  --accent: #c084fc;
+  --on-accent: #1c0b2e;
+  --accent-hover: #d2a2ff;
+  --btn-bg: #111111;
+  --btn-hover: #1f1f1f;
+  --btn-text: #f5f5f5;
+  --chip-bg: #0d0d0d;
+  --sel-bg: #242424;
+  --ok: #4ade80;
+  --err: #ff7b7b;
+  --err-bg: rgba(255, 123, 123, 0.10);
+  --ring: rgba(192, 132, 252, 0.22);
   --masculine: #4ea6ff;
   --androgynous: #b58cff;
   --feminine: #ff6db3;
-  --shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
-  --dz-hover: rgba(63, 224, 197, 0.06);
+  --shadow: 0 18px 50px rgba(0, 0, 0, 0.8);
+  --dz-hover: rgba(192, 132, 252, 0.07);
 }
 
 [data-theme="light"] {
@@ -195,6 +196,80 @@ main { padding: 34px 0 10px; }
 .file-meta { min-width: 0; flex: 1; }
 
 .file-name { font-weight: 700; font-size: 15.5px; overflow-wrap: anywhere; }
+
+/* ------------------------------ microphone ----------------------------- */
+
+.or-sep {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 12.5px;
+  margin-top: 2px;
+}
+
+.or-sep::before,
+.or-sep::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.mic-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mic-btn {
+  padding: 10px 18px;
+  font-weight: 700;
+  font-size: 14px;
+  border-radius: 12px;
+}
+
+.mic-btn .mic-icon { width: 18px; height: 18px; flex: none; }
+
+.mic-dot {
+  display: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--err);
+  animation: mic-pulse 1s ease-in-out infinite;
+}
+
+.mic-btn.recording {
+  border-color: var(--err);
+  color: var(--err);
+  background: var(--err-bg);
+}
+
+.mic-btn.recording .mic-dot { display: inline-block; }
+.mic-btn.recording .mic-icon { display: none; }
+
+.mic-timer {
+  font-variant-numeric: tabular-nums;
+  font-weight: 800;
+  font-size: 15px;
+  color: var(--err);
+}
+
+.mic-status {
+  color: var(--text2);
+  max-width: 560px;
+  text-align: center;
+}
+
+.mic-status.mic-error { color: var(--err); }
+
+@keyframes mic-pulse {
+  50% { opacity: 0.35; }
+}
 
 /* ------------------------------- buttons ------------------------------- */
 
@@ -430,4 +505,5 @@ footer {
 @media (prefers-reduced-motion: reduce) {
   .check-badge { animation: none; }
   .spinner { animation-duration: 1.6s; }
+  .mic-dot { animation: none; }
 }

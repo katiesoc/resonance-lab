@@ -1,7 +1,11 @@
 """Local web interface for Resonance Lab.
 
-A tiny single-purpose HTTP server bound to 127.0.0.1 only, serving
-``webui/`` (HTML/CSS/JS) plus a small JSON + upload API:
+A tiny single-purpose HTTP server serving ``webui/`` (HTML/CSS/JS) plus a
+small JSON + upload API.  By default it binds to 127.0.0.1 only.  With
+LAN access enabled it listens on 0.0.0.0 instead, accepts Host headers for
+local-network / Tailscale addresses and also speaks HTTPS on the same port
+using a self-signed certificate (browsers only allow microphone recording in
+a secure context, i.e. localhost or HTTPS).
 
     POST /api/process?name=<file>&theme=dark|light   raw file bytes as body
     GET  /api/job/<id>                               job status + result stats
@@ -24,6 +28,9 @@ import re
 import secrets
 import shutil
 import signal
+import socket
+import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -36,7 +43,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import APP_NAME, render
+from . import APP_NAME, network, render
+from . import settings as rl_settings
 from .media import MediaError
 from .pipeline import Report, SessionFiles, analyze_file
 from .pitch import PitchError, ZONES
@@ -44,6 +52,7 @@ from .settings import BASE_DIR, DEFAULT_OUTPUT_DIR, load_settings, save_settings
 
 WEBUI_DIR = Path(__file__).resolve().parent / "webui"
 ASSETS_DIR = BASE_DIR / "assets"
+DEFAULT_PORT = 8765
 MAX_UPLOAD = 4 * 1024 ** 3          # 4 GiB safety limit
 JOB_PATH_RE = re.compile(r"^/api/job/([0-9a-f]{8,32})(?:/(report\.png|audio\.mp3))?$")
 
@@ -107,10 +116,16 @@ class ResonanceLabWebServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr, handler, *, output_dir: Path, theme: str):
+    def __init__(self, addr, handler, *, output_dir: Path, theme: str,
+                 remote_access: bool = False, ssl_context: ssl.SSLContext | None = None):
         super().__init__(addr, handler)
         self.output_dir = Path(output_dir)
         self.theme = theme if theme in ("dark", "light") else "dark"
+        self.remote_access = bool(remote_access)
+        # When set, HTTPS and plain HTTP are both accepted on the same port:
+        # a connection starting with a TLS handshake byte is wrapped in TLS.
+        self.ssl_context = ssl_context
+        self.tls_enabled = ssl_context is not None
         self.jobs: "OrderedDict[str, Job]" = OrderedDict()
         self.lock = threading.Lock()
         self.max_jobs = 24
@@ -121,6 +136,35 @@ class ResonanceLabWebServer(ThreadingHTTPServer):
         self.session_token = secrets.token_hex(12)
         self._idle_timer: threading.Timer | None = None
         self.idle_shutdown_delay = 2.0
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        if self.ssl_context is None:
+            return sock, addr
+        try:
+            sock.settimeout(10)
+            first = sock.recv(1, socket.MSG_PEEK)
+            if first == b"\x16":            # TLS handshake record
+                tls_sock = self.ssl_context.wrap_socket(sock, server_side=True)
+                tls_sock.settimeout(None)
+                return tls_sock, addr
+            sock.settimeout(None)
+            return sock, addr
+        except (OSError, ssl.SSLError):
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise OSError("connection setup failed")
+
+    def handle_error(self, request, client_address):
+        # Browsers (especially phones) drop keep-alive connections abruptly;
+        # that is normal and should not spray tracebacks into the terminal.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
+                            TimeoutError, ssl.SSLError)):
+            return
+        super().handle_error(request, client_address)
 
     # -- close-the-tab shutdown ------------------------------------------- #
 
@@ -215,6 +259,38 @@ def _rerender_done_jobs(server: ResonanceLabWebServer) -> None:
             continue
 
 
+def apply_theme(server: ResonanceLabWebServer, theme: str) -> None:
+    """Change the server's report theme and re-render finished jobs."""
+    server.theme = theme
+    _rerender_done_jobs(server)
+
+
+def stop_server(server: ResonanceLabWebServer, thread: threading.Thread | None = None,
+                timeout: float = 3.0) -> int:
+    """Stop the server, close its socket and wipe every output it generated.
+
+    Returns the number of temporary output files deleted.
+    """
+    server.cancel_idle_shutdown()
+    if thread is None or thread.is_alive():
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=timeout)
+    try:
+        server.server_close()
+    except Exception:
+        pass
+    removed = server.session_files.purge()
+    with server.lock:
+        leftovers = [j.upload_dir for j in server.jobs.values() if j.upload_dir is not None]
+    for d in leftovers:
+        shutil.rmtree(d, ignore_errors=True)
+    return removed
+
+
 # --------------------------------------------------------------------------- #
 #  HTTP handler
 # --------------------------------------------------------------------------- #
@@ -252,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
             hostname = host[1:host.find("]")] if "]" in host else host
         else:
             hostname = host.split(":")[0]
-        return hostname in ("127.0.0.1", "localhost", "::1")
+        return network.host_allowed(hostname, self.server.remote_access)
 
     def _read_json(self) -> dict:
         try:
@@ -335,6 +411,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             return self._json(200, {"theme": self.server.theme,
                                     "output_dir": _tildify(self.server.output_dir),
+                                    "remote_access": self.server.remote_access,
                                     "session_token": self.server.session_token})
 
         if path == "/api/jobs":
@@ -405,6 +482,11 @@ class Handler(BaseHTTPRequestHandler):
             token = body.get("token")
             if not isinstance(token, str) or not secrets.compare_digest(token, self.server.session_token):
                 return self._json(403, {"error": "Bad session token."})
+            if self.server.remote_access:
+                # Other devices may be connected: closing one tab must not stop
+                # the server.  LAN access is switched off in the desktop app
+                # (or with Ctrl+C for the standalone server).
+                return self._json(200, {"ok": True, "shutdown_in": None})
             self.server.schedule_idle_shutdown()
             return self._json(200, {"ok": True, "shutdown_in": self.server.idle_shutdown_delay})
 
@@ -419,11 +501,10 @@ class Handler(BaseHTTPRequestHandler):
             theme = body.get("theme")
             if theme not in ("dark", "light"):
                 return self._json(400, {"error": "theme must be 'dark' or 'light'."})
-            self.server.theme = theme
             settings = load_settings()
             settings["theme"] = theme      # only the theme is a saved preference
             save_settings(settings)
-            _rerender_done_jobs(self.server)
+            apply_theme(self.server, theme)
             return self._json(200, {"theme": theme})
 
         if parsed.path == "/api/process":
@@ -482,37 +563,83 @@ class Handler(BaseHTTPRequestHandler):
 #  Entry point
 # --------------------------------------------------------------------------- #
 
-def make_server(port: int = 8765, *, output_dir: str | Path | None = None,
-                theme: str | None = None) -> ResonanceLabWebServer:
-    """Create a bound server (tries the next 10 ports if ``port`` is taken)."""
+def _remote_ssl_context() -> ssl.SSLContext | None:
+    """TLS context backed by a self-signed cert, or None if unavailable."""
+    try:
+        paths = network.ensure_remote_cert(rl_settings.config_path().parent)
+    except Exception:
+        paths = None
+    if not paths:
+        return None
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(str(paths[0]), str(paths[1]))
+        return ctx
+    except (OSError, ssl.SSLError):
+        return None
+
+
+def make_server(port: int = DEFAULT_PORT, *, output_dir: str | Path | None = None,
+                theme: str | None = None,
+                remote_access: bool | None = None) -> ResonanceLabWebServer:
+    """Create a bound server (tries the next 10 ports if ``port`` is taken).
+
+    ``remote_access=None`` follows the saved setting; otherwise True listens
+    on all interfaces (LAN / Tailscale) and False only on 127.0.0.1.
+    """
     settings = load_settings()
+    if remote_access is None:
+        remote_access = bool(settings.get("remote_access", False))
     theme = theme if theme in ("dark", "light") else settings.get("theme", "dark")
     out_dir = Path(output_dir).expanduser() if output_dir else Path(
         settings.get("output_dir", str(DEFAULT_OUTPUT_DIR))).expanduser()
+    bind_host = "0.0.0.0" if remote_access else "127.0.0.1"
+    ssl_context = _remote_ssl_context() if remote_access else None
     candidates = [port + i for i in range(11)] + [0]
     last_exc: OSError | None = None
     for candidate in candidates:
         try:
-            return ResonanceLabWebServer(("127.0.0.1", candidate), Handler,
-                                       output_dir=out_dir, theme=theme)
+            return ResonanceLabWebServer((bind_host, candidate), Handler,
+                                       output_dir=out_dir, theme=theme,
+                                       remote_access=remote_access, ssl_context=ssl_context)
         except OSError as exc:
             last_exc = exc
             continue
     raise last_exc if last_exc else OSError("Could not bind a local port.")
 
 
-def run_web(port: int = 8765, *, open_browser: bool = True,
-            theme_override: str | None = None, output_dir: str | None = None) -> int:
+def run_web(port: int = DEFAULT_PORT, *, open_browser: bool = True,
+            theme_override: str | None = None, output_dir: str | None = None,
+            remote_access: bool | None = None) -> int:
     try:
-        server = make_server(port, output_dir=output_dir, theme=theme_override)
+        server = make_server(port, output_dir=output_dir, theme=theme_override,
+                             remote_access=remote_access)
     except OSError as exc:
         print(f"error: could not start the web interface ({exc})", flush=True)
         return 1
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"{APP_NAME} web interface: {url}")
-    print("Local only (127.0.0.1). Nothing is played aloud.")
-    print("Temporary outputs are deleted when you close the browser tab or press Ctrl+C.", flush=True)
+    if server.remote_access:
+        scheme = "https" if server.tls_enabled else "http"
+        remote = network.local_urls(actual_port, scheme=scheme)
+        print("LAN is ON — also reachable from other devices:", flush=True)
+        if remote:
+            for item in remote:
+                print(f"  {item.label:<28} {item.url}")
+        else:
+            print("  (no local network address found — is Wi-Fi or Tailscale connected?)")
+        print("Anyone on that network with the address can use this page while it runs.")
+        if server.tls_enabled:
+            print("On another device, accept the one-time certificate warning to allow mic recording.")
+        else:
+            print("Microphone recording on other devices needs HTTPS (openssl was not found).")
+        print("Temporary outputs are deleted when you stop the server (Ctrl+C).", flush=True)
+    else:
+        print("Local only (127.0.0.1). Nothing is played aloud.")
+        print("Temporary outputs are deleted when you close the browser tab or press Ctrl+C.",
+              flush=True)
     if open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
 
@@ -531,13 +658,7 @@ def run_web(port: int = 8765, *, open_browser: bool = True,
     except KeyboardInterrupt:
         pass
     finally:
-        server.cancel_idle_shutdown()
-        server.server_close()
-        removed = server.session_files.purge()
-        with server.lock:
-            leftovers = [j.upload_dir for j in server.jobs.values() if j.upload_dir is not None]
-        for d in leftovers:
-            shutil.rmtree(d, ignore_errors=True)
+        removed = stop_server(server)
         note = f" ({removed} temporary output file(s) deleted)" if removed else ""
         print(f"Resonance Lab web interface stopped{note}.", flush=True)
     return 0

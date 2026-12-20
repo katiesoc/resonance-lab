@@ -52,12 +52,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     web = sub.add_parser("web", help="run the local web interface (pick a file in your browser)")
     web.add_argument("--port", type=int, default=8765,
-                     help="port on 127.0.0.1 (default 8765; the next free port is used if busy)")
+                     help="port (default 8765; the next free port is used if busy)")
     web.add_argument("--no-browser", action="store_true", help="do not open the browser automatically")
     web.add_argument("--out", metavar="DIR", default=None,
                      help="folder for the PNG/MP3 (default: saved output folder)")
     web.add_argument("--theme", choices=("dark", "light"), dest="sub_theme", default=None,
                      help="initial report theme (default: saved preference)")
+    remote = web.add_mutually_exclusive_group()
+    remote.add_argument("--remote", dest="remote_access", action="store_true", default=None,
+                        help="allow access from your phone or other devices (LAN / Tailscale); "
+                             "overrides the saved LAN setting")
+    remote.add_argument("--local", dest="remote_access", action="store_false", default=None,
+                        help="listen on 127.0.0.1 only, even if LAN is saved on")
     return parser
 
 
@@ -69,6 +75,7 @@ def cmd_web(args: argparse.Namespace) -> int:
         open_browser=not args.no_browser,
         theme_override=args.sub_theme or args.theme,
         output_dir=args.out,
+        remote_access=args.remote_access,
     )
 
 

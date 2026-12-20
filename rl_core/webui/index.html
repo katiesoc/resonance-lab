@@ -59,8 +59,9 @@
       </svg>
 
       <h2>Check your voice pitch — privately.</h2>
-      <p class="lede">Pick a voice or video file, press <b>Process</b>, and Resonance Lab measures your pitch on this
-        device, converts it to MP3 automatically and saves a PNG graph — nothing is ever played aloud.</p>
+      <p class="lede">Pick a voice or video file — or record yourself with the microphone — press <b>Process</b>,
+        and Resonance Lab measures your pitch on this device, converts it to MP3 automatically and saves a PNG
+        graph — nothing is ever played aloud.</p>
 
       <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Choose a voice or video file, or drop one here">
         <input type="file" id="file-input" hidden
@@ -84,6 +85,23 @@
           <button id="btn-change" class="ghost small" type="button">Change</button>
         </div>
       </div>
+
+      <div class="or-sep" aria-hidden="true"><span>or record straight from your microphone</span></div>
+
+      <div class="mic-row">
+        <button id="btn-mic" class="ghost mic-btn" type="button" aria-pressed="false"
+                title="Record a voice sample using this device's microphone">
+          <span class="mic-dot" aria-hidden="true"></span>
+          <svg class="mic-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="9" y="2.5" width="6" height="11.5" rx="3" fill="none" stroke="currentColor" stroke-width="2"/>
+            <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3.5M8.5 21.5h7" fill="none"
+                  stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <span id="mic-label">Speak into the microphone</span>
+        </button>
+        <span id="mic-timer" class="mic-timer" hidden>0:00</span>
+      </div>
+      <p id="mic-status" class="mic-status small" role="status" hidden></p>
 
       <button id="btn-process" class="primary big" type="button" disabled>Process</button>
 

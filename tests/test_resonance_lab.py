@@ -4,8 +4,10 @@ Run with:  python3 -m unittest discover -s tests -v
 """
 from __future__ import annotations
 
+import http.client
 import json
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -25,7 +27,7 @@ if str(ROOT) not in sys.path:
 
 import cairo  # noqa: E402
 
-from rl_core import media, pipeline, pitch, render, settings, web  # noqa: E402
+from rl_core import media, network, pipeline, pitch, render, settings, web  # noqa: E402
 from rl_core.pipeline import analyze_file  # noqa: E402
 
 SR = pitch.SR
@@ -263,7 +265,7 @@ class RenderTests(unittest.TestCase):
         return r, g, b
 
     def test_png_created_dark_and_light(self):
-        for theme, expected_bg in (("dark", (0x0b, 0x0e, 0x15)), ("light", (0xee, 0xf1, 0xf8))):
+        for theme, expected_bg in (("dark", (0x00, 0x00, 0x00)), ("light", (0xee, 0xf1, 0xf8))):
             with self.subTest(theme=theme):
                 out = self.dir / f"report_{theme}.png"
                 render.render_report_png(out, self.result, filename="voice_clip.mp4", theme=theme)
@@ -513,12 +515,17 @@ class WebTests(unittest.TestCase):
         self.assertIn(b"Results Finished", body)
         self.assertIn(b">Process<", body)
         self.assertIn(b"Resonance Lab", body)
+        self.assertIn(b"btn-mic", body)                       # microphone recording option
+        self.assertIn(b"Speak into the microphone", body)
         for path, ctype in (("/style.css", "text/css"), ("/app.js", "text/javascript"),
                             ("/icon.png", "image/png")):
             status, headers, body = self._req("GET", path)
             self.assertEqual(status, 200, path)
             self.assertIn(ctype, headers["Content-Type"])
             self.assertGreater(len(body), 100)
+            if path == "/app.js":
+                self.assertIn(b"getUserMedia", body)          # asks the browser for mic permission
+                self.assertIn(b"MediaRecorder", body)
         # nothing else is exposed (no directory traversal / source files)
         for path in ("/../rl_core/gui.py", "/rl_core/gui.py", "/api/nope"):
             status, _h, _b = self._req("GET", path)
@@ -711,7 +718,7 @@ class WebTests(unittest.TestCase):
             b, g, r, _a = data[0:4]
             return r, g, b
 
-        self.assertEqual(bg(), (0x0b, 0x0e, 0x15))
+        self.assertEqual(bg(), (0x00, 0x00, 0x00))
         status, _h, body = self._post_json("/api/theme", {"theme": "light"})
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["theme"], "light")
@@ -728,7 +735,185 @@ class WebTests(unittest.TestCase):
         # restore dark for any later tests
         status, _h, _b = self._post_json("/api/theme", {"theme": "dark"})
         self.assertEqual(status, 200)
-        self.assertEqual(bg(), (0x0b, 0x0e, 0x15))
+        self.assertEqual(bg(), (0x00, 0x00, 0x00))
+
+
+# --------------------------------------------------------------------------- #
+#  Remote Access (LAN / Tailscale reachability, HTTPS for the microphone)
+# --------------------------------------------------------------------------- #
+
+class NetworkHelperTests(unittest.TestCase):
+    def test_classify_address(self):
+        self.assertEqual(network.classify_address("192.168.1.20", "wlan0"), "lan")
+        self.assertEqual(network.classify_address("10.0.0.5", "eth0"), "lan")
+        self.assertEqual(network.classify_address("100.101.102.103", "tailscale0"), "tailscale")
+        self.assertEqual(network.classify_address("100.64.1.2", "eth0"), "tailscale")
+        self.assertEqual(network.classify_address("8.8.8.8", "eth0"), "network")
+        self.assertEqual(network.classify_address("fd7a:115c:a1e0::1", "eth0"), "tailscale")
+        self.assertEqual(network.classify_address("2001:db8::1", "eth0"), "network")
+
+    def test_host_allowed(self):
+        for host in ("127.0.0.1", "localhost", "::1"):
+            self.assertTrue(network.host_allowed(host, False))
+            self.assertTrue(network.host_allowed(host, True))
+        for host in ("192.168.0.8", "100.118.81.119", "fd7a:115c:a1e0::1"):
+            self.assertFalse(network.host_allowed(host, False))
+            self.assertTrue(network.host_allowed(host, True))
+        self.assertTrue(network.host_allowed("my-pc.tail1234.ts.net", True))
+        self.assertTrue(network.host_allowed("my-pc.local", True))
+        # arbitrary hostnames (DNS-rebinding style) stay refused
+        self.assertFalse(network.host_allowed("evil.example", True))
+        self.assertFalse(network.host_allowed("evil.example", False))
+        self.assertFalse(network.host_allowed("", True))
+
+    def test_format_url(self):
+        self.assertEqual(network.format_url("192.168.0.8", 8765, "https"), "https://192.168.0.8:8765/")
+        self.assertEqual(network.format_url("fd7a::1", 8765), "http://[fd7a::1]:8765/")
+
+    def test_self_signed_cert_covers_local_addresses(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl not installed")
+        with tempfile.TemporaryDirectory(prefix="resonance-lab-cert-") as tmp:
+            paths = network.ensure_remote_cert(tmp)
+            self.assertIsNotNone(paths)
+            cert, key = paths
+            self.assertTrue(cert.exists() and key.exists())
+            self.assertEqual(key.stat().st_mode & 0o077, 0)
+            mtime = cert.stat().st_mtime_ns
+            self.assertEqual(network.ensure_remote_cert(tmp), (cert, key))
+            self.assertEqual(cert.stat().st_mtime_ns, mtime)
+            san = subprocess.run(
+                ["openssl", "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertIn("IP Address:127.0.0.1", san)
+            self.assertIn("DNS:localhost", san)
+
+
+class RemoteAccessTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="resonance-lab-remote-test-")
+        cls.dir = Path(cls.tmp.name)
+        cls._orig_config_path = settings.config_path
+        settings.config_path = lambda: cls.dir / "settings.json"
+
+    @classmethod
+    def tearDownClass(cls):
+        settings.config_path = cls._orig_config_path
+        cls.tmp.cleanup()
+
+    def _start(self, remote: bool):
+        srv = web.make_server(0, output_dir=self.dir / "out", theme="dark", remote_access=remote)
+        port = srv.server_address[1]
+        thread = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True,
+        )
+        thread.start()
+        self.addCleanup(lambda: web.stop_server(srv, thread))
+        return srv, port, thread
+
+    @staticmethod
+    def _http(port, method, path, host="127.0.0.1", body=None, headers=None):
+        hdrs = dict(headers or {})
+        hdrs["Host"] = host
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def test_settings_round_trip_remote_access(self):
+        settings.save_settings({**settings.default_settings(), "remote_access": True})
+        self.assertTrue(settings.load_settings()["remote_access"])
+        settings.save_settings({**settings.default_settings(), "remote_access": False})
+        self.assertFalse(settings.load_settings()["remote_access"])
+        (self.dir / "settings.json").write_text(json.dumps({"remote_access": "yes"}),
+                                                encoding="utf-8")
+        self.assertFalse(settings.load_settings()["remote_access"])
+
+    def test_web_cli_remote_flags(self):
+        import resonance_lab
+        parser = resonance_lab.build_parser()
+        self.assertIsNone(parser.parse_args(["web"]).remote_access)
+        self.assertTrue(parser.parse_args(["web", "--remote"]).remote_access)
+        self.assertFalse(parser.parse_args(["web", "--local"]).remote_access)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["web", "--remote", "--local"])
+
+    def test_remote_server_binds_all_interfaces_and_guards_hosts(self):
+        srv, port, thread = self._start(True)
+        self.assertEqual(srv.server_address[0], "0.0.0.0")
+        self.assertTrue(srv.remote_access)
+        # a phone reaching the LAN / Tailscale IP sends that IP as Host
+        status, body = self._http(port, "GET", "/api/settings", host=f"192.168.1.50:{port}")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["remote_access"])
+        status, _body = self._http(port, "GET", "/api/settings", host=f"100.64.0.7:{port}")
+        self.assertEqual(status, 200)
+        # arbitrary hostnames (DNS rebinding) are still refused
+        status, _body = self._http(port, "GET", "/api/settings", host="evil.example")
+        self.assertEqual(status, 403)
+        # closing one browser tab must not stop a server shared with other devices
+        srv.idle_shutdown_delay = 0.2
+        status, body = self._http(
+            port, "POST", "/api/bye", host="127.0.0.1",
+            body=json.dumps({"token": data["session_token"]}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIsNone(json.loads(body)["shutdown_in"])
+        time.sleep(0.5)
+        self.assertTrue(thread.is_alive())
+
+    def test_local_server_stays_localhost_only(self):
+        srv, port, _thread = self._start(False)
+        self.assertEqual(srv.server_address[0], "127.0.0.1")
+        self.assertFalse(srv.remote_access)
+        status, _body = self._http(port, "GET", "/api/settings", host="192.168.1.50")
+        self.assertEqual(status, 403)
+        status, body = self._http(port, "GET", "/api/settings")
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)["remote_access"])
+
+    def test_same_port_serves_https_and_http(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl not installed")
+        srv, port, _thread = self._start(True)
+        if not srv.tls_enabled:
+            self.skipTest("self-signed certificate could not be created")
+        ctx = ssl._create_unverified_context()
+        conn = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=10)
+        try:
+            conn.request("GET", "/api/settings", headers={"Host": f"192.168.1.50:{port}"})
+            resp = conn.getresponse()
+            data = json.loads(resp.read())
+        finally:
+            conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(data["remote_access"])
+        # plain HTTP on the very same port still works for this computer
+        status, _body = self._http(port, "GET", "/api/settings")
+        self.assertEqual(status, 200)
+
+    def test_stop_server_wipes_tracked_outputs(self):
+        out = self.dir / "stop_out"
+        out.mkdir(exist_ok=True)
+        temp_png = out / "temp_pitch.png"
+        temp_png.write_bytes(b"png")
+        srv = web.make_server(0, output_dir=out, theme="dark", remote_access=False)
+        srv.session_files.track(temp_png)
+        thread = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True,
+        )
+        thread.start()
+        removed = web.stop_server(srv, thread)
+        self.assertEqual(removed, 1)
+        self.assertFalse(temp_png.exists())
+        self.assertFalse(thread.is_alive())
 
 
 if __name__ == "__main__":

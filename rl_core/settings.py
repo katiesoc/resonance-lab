@@ -1,4 +1,4 @@
-"""Small JSON settings file (theme + output folder), stored per user."""
+"""Small JSON settings file (theme, output folder, LAN access), stored per user."""
 from __future__ import annotations
 
 import json
@@ -13,7 +13,7 @@ def config_path() -> Path:
 
 
 def default_settings() -> dict:
-    return {"theme": "dark", "output_dir": str(DEFAULT_OUTPUT_DIR)}
+    return {"theme": "dark", "output_dir": str(DEFAULT_OUTPUT_DIR), "remote_access": False}
 
 
 def load_settings() -> dict:
@@ -25,6 +25,8 @@ def load_settings() -> dict:
                 data["theme"] = raw["theme"]
             if isinstance(raw.get("output_dir"), str) and raw["output_dir"].strip():
                 data["output_dir"] = raw["output_dir"]
+            if isinstance(raw.get("remote_access"), bool):
+                data["remote_access"] = raw["remote_access"]
     except (OSError, ValueError):
         pass
     return data

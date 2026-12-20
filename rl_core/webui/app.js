@@ -110,6 +110,160 @@
     loadRecent();
   }
 
+  // ---------------------------- microphone ---------------------------- //
+
+  const mic = { recorder: null, stream: null, chunks: [], startedAt: 0, timer: null };
+
+  function stopStream(stream) {
+    if (!stream) return;
+    try { stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* ignore */ }
+  }
+
+  function setMicStatus(text, isError) {
+    const el = $("mic-status");
+    el.classList.toggle("mic-error", !!isError);
+    el.textContent = text || "";
+    el.hidden = !text;
+  }
+
+  function pickRecordingFormat() {
+    const candidates = [
+      ["audio/webm;codecs=opus", "webm"],
+      ["audio/webm", "webm"],
+      ["audio/mp4", "m4a"],
+      ["audio/ogg;codecs=opus", "ogg"],
+    ];
+    if (typeof MediaRecorder.isTypeSupported !== "function") return ["", "webm"];
+    for (const [mime, ext] of candidates) {
+      if (MediaRecorder.isTypeSupported(mime)) return [mime, ext];
+    }
+    return ["", "webm"];
+  }
+
+  function recording() {
+    return !!(mic.recorder && mic.recorder.state !== "inactive");
+  }
+
+  function setRecordingUI(on) {
+    const btn = $("btn-mic");
+    btn.classList.toggle("recording", on);
+    btn.setAttribute("aria-pressed", String(on));
+    $("mic-label").textContent = on ? "Stop & use recording" : "Speak into the microphone";
+    $("mic-timer").hidden = !on;
+    if (on) {
+      $("btn-process").disabled = true;
+    } else if (!recording()) {
+      $("btn-process").disabled = !state.file;
+    }
+  }
+
+  function updateMicTimer() {
+    const secs = Math.max(0, Math.floor((Date.now() - mic.startedAt) / 1000));
+    $("mic-timer").textContent = fmtTime(secs);
+  }
+
+  function stopMicTimer() {
+    if (mic.timer) { clearInterval(mic.timer); mic.timer = null; }
+  }
+
+  async function startMic() {
+    setMicStatus("");
+    if (!window.isSecureContext || !navigator.mediaDevices ||
+        !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      setMicStatus(
+        "The microphone needs a secure connection. Open the https:// address shown under " +
+        "LAN in Resonance Lab (or http://127.0.0.1 on this computer), then try again.",
+        true,
+      );
+      return;
+    }
+    const [mime, ext] = pickRecordingFormat();
+    let stream;
+    try {
+      // The browser asks for microphone permission here.
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      const name = err && err.name;
+      let msg = "Could not start the microphone.";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") {
+        msg = "Microphone permission was denied. Allow microphone access for this site in your browser and try again.";
+      } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        msg = "No microphone was found on this device.";
+      } else if (name === "NotReadableError" || name === "TrackStartError") {
+        msg = "The microphone is busy or could not be started. Close other apps using it and try again.";
+      }
+      setMicStatus(msg, true);
+      return;
+    }
+    let rec;
+    try {
+      rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    } catch (e) {
+      try {
+        rec = new MediaRecorder(stream);
+      } catch (e2) {
+        stopStream(stream);
+        setMicStatus("This browser could not record audio.", true);
+        return;
+      }
+    }
+    mic.recorder = rec;
+    mic.stream = stream;
+    mic.chunks = [];
+    mic.startedAt = Date.now();
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) mic.chunks.push(e.data); };
+    rec.onerror = () => {
+      stopMicTimer();
+      stopStream(mic.stream);
+      mic.stream = null;
+      mic.recorder = null;
+      setRecordingUI(false);
+      setMicStatus("Recording failed — please try again.", true);
+    };
+    rec.onstop = () => finishMic(ext, rec.mimeType || mime || "audio/webm");
+    try {
+      rec.start();
+    } catch (e) {
+      stopStream(stream);
+      mic.stream = null;
+      mic.recorder = null;
+      setMicStatus("Could not start recording in this browser.", true);
+      return;
+    }
+    setRecordingUI(true);
+    updateMicTimer();
+    mic.timer = setInterval(updateMicTimer, 200);
+  }
+
+  function stopMic() {
+    if (recording()) {
+      try { mic.recorder.stop(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function finishMic(ext, type) {
+    stopMicTimer();
+    const duration = (Date.now() - mic.startedAt) / 1000;
+    stopStream(mic.stream);
+    mic.stream = null;
+    mic.recorder = null;
+    setRecordingUI(false);
+    const chunks = mic.chunks;
+    mic.chunks = [];
+    const blob = new Blob(chunks, { type: type || "audio/webm" });
+    if (!blob.size) {
+      setMicStatus("Nothing was recorded — try again and speak a little longer.", true);
+      return;
+    }
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-` +
+                  `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    const file = new File([blob], `mic-${stamp}.${ext}`, { type: blob.type || "audio/webm" });
+    setFile(file);
+    setMicStatus(`Recorded ${fmtTime(duration)} of audio (${fmtSize(blob.size)}) — press Process to analyse it.`);
+  }
+
   // ------------------------------- flow ------------------------------- //
 
   function beginUpload() {
@@ -283,6 +437,7 @@
     // itself down and wipe the temporary outputs. A reload fires /api/bye too,
     // but the fresh page load cancels it within the grace period.
     window.addEventListener("pagehide", () => {
+      stopStream(mic.stream);
       if (!state.sessionToken || !navigator.sendBeacon) return;
       try {
         const blob = new Blob([JSON.stringify({ token: state.sessionToken })], { type: "application/json" });
@@ -323,6 +478,10 @@
       if (files && files.length && !$("panel-start").hidden) setFile(files[0]);
     });
 
+    $("btn-mic").addEventListener("click", () => {
+      if (recording()) stopMic();
+      else startMic();
+    });
     $("btn-process").addEventListener("click", beginUpload);
     $("btn-view").addEventListener("click", () => { if (state.lastJob) showResult(state.lastJob); });
     $("btn-again1").addEventListener("click", backToStart);

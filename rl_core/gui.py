@@ -11,6 +11,7 @@ import re
 import signal
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import gi
@@ -21,7 +22,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 import cairo  # noqa: E402
 
-from . import APP_NAME, render  # noqa: E402
+from . import APP_NAME, network, render, web  # noqa: E402
 from .media import SUPPORTED_EXTENSIONS  # noqa: E402
 from .pipeline import Report, SessionFiles, analyze_file  # noqa: E402
 from .settings import BASE_DIR, load_settings, save_settings  # noqa: E402
@@ -31,16 +32,21 @@ ICON_PATH = BASE_DIR / "assets" / "icon.png"
 # Extra widget colours that are not part of the report palette.
 UI = {
     "dark": {
-        "btn_bg": "#182036", "btn_hover": "#212c49", "btn_text": "#e6edf9",
-        "chip_bg": "#141b2b", "sel_bg": "#2a3859",
-        "accent_hover": "#66e9d4", "accent_active": "#2cc7ae",
-        "ok": "#5fe3c4", "err": "#ff8d8d",
+        # AMOLED: neutral graphite controls on true black
+        "btn_bg": "#111111", "btn_hover": "#1f1f1f", "btn_text": "#f5f5f5",
+        "chip_bg": "#0d0d0d", "sel_bg": "#242424",
+        "accent_hover": "#d2a2ff", "accent_active": "#aa74f0",
+        "ok": "#4ade80", "err": "#ff7b7b",
+        "backdrop": "rgba(0, 0, 0, 0.72)",
+        "copy_bg": "#15803d",
     },
     "light": {
         "btn_bg": "#ffffff", "btn_hover": "#eef2fa", "btn_text": "#22304a",
         "chip_bg": "#f1f4fa", "sel_bg": "#dfe6f5",
         "accent_hover": "#0c8a78", "accent_active": "#0a7566",
         "ok": "#0c8574", "err": "#c8323c",
+        "backdrop": "rgba(14, 22, 40, 0.42)",
+        "copy_bg": "#15803d",
     },
 }
 
@@ -71,6 +77,23 @@ def _build_css(theme: str) -> str:
         box-shadow: none; text-shadow: none; }}
     button.ghost:hover {{ background-image: none; background-color: {u['btn_hover']}; }}
     button.ghost:disabled {{ color: {p['muted']}; background-image: none; background-color: {u['btn_bg']}; }}
+    button.ghost:checked {{ background-image: none; background-color: {p['accent']}; color: {p['on_accent']};
+        font-weight: bold; border-color: {p['accent']}; }}
+    button.ghost:checked:hover {{ background-image: none; background-color: {u['accent_hover']}; }}
+    .lan-backdrop {{ background-color: {u['backdrop']}; }}
+    .lan-card {{ background-color: {p['card']}; border: 1px solid {p['border']};
+        border-radius: 16px; padding: 18px 22px 20px 22px; }}
+    .lan-title {{ color: {p['text']}; font-size: 16px; font-weight: bold; }}
+    .lan-note {{ color: {p['muted']}; font-size: 12px; }}
+    .lan-label {{ color: {p['text2']}; font-size: 12.5px; font-weight: bold; }}
+    entry.lan-url {{ background-image: none; background-color: {u['chip_bg']}; color: {p['text']};
+        border: 1px solid {p['border']}; border-radius: 7px; padding: 3px 8px;
+        font-family: monospace; font-size: 12.5px; min-height: 24px; box-shadow: none; }}
+    button.lan-close {{ background-image: none; background-color: transparent; color: {p['text2']};
+        border: 1px solid transparent; border-radius: 8px; padding: 1px 10px; font-size: 16px;
+        font-weight: bold; min-height: 0; min-width: 0; box-shadow: none; text-shadow: none; }}
+    button.lan-close:hover {{ background-image: none; background-color: {u['btn_hover']};
+        color: {p['text']}; border-color: {p['border']}; }}
     .theme-toggle button {{ background-image: none; background-color: {u['btn_bg']}; color: {p['text2']};
         font-size: 12.5px; padding: 5px 13px; border: 1px solid {p['border']}; box-shadow: none; text-shadow: none; }}
     .theme-toggle button:checked {{ background-image: none; background-color: {u['sel_bg']}; color: {p['text']}; font-weight: bold; }}
@@ -201,6 +224,9 @@ class ResonanceLabWindow(Gtk.Window):
         self._job = 0
         self._last_dir: Path | None = None
         self._syncing_theme = False
+        self._web_server: web.ResonanceLabWebServer | None = None
+        self._web_thread: threading.Thread | None = None
+        self._syncing_lan = False
 
         self.set_default_size(1220, 730)
         self.set_size_request(960, 640)
@@ -222,6 +248,12 @@ class ResonanceLabWindow(Gtk.Window):
         self._build_ui()
         self._apply_theme(self.theme, persist=False)
 
+        # LAN is a saved setting: re-open it (and show its address popup) at startup.
+        if settings.get("remote_access"):
+            self._sync_lan_button(True)
+            if not self._enable_lan(persist=False):
+                self._sync_lan_button(False)
+
         # Drag & drop anywhere on the window
         self.drag_dest_set(
             Gtk.DestDefaults.ALL,
@@ -229,20 +261,26 @@ class ResonanceLabWindow(Gtk.Window):
             Gdk.DragAction.COPY,
         )
         self.connect("drag-data-received", self._on_drop)
+        self.connect("key-press-event", self._on_key_press)
         self.connect("destroy", self._on_destroy)
 
     def _on_destroy(self, _widget) -> None:
-        """Closing the app wipes every output file it generated this session."""
+        """Closing the app stops LAN access and wipes every output it generated."""
         try:
-            self.session.purge()
+            self._disable_lan(persist=False, announce=False)
         finally:
-            Gtk.main_quit()
+            try:
+                self.session.purge()
+            finally:
+                Gtk.main_quit()
 
     # ------------------------------------------------------------------ UI -- #
     def _build_ui(self) -> None:
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         root.get_style_context().add_class("vs-root")
-        self.add(root)
+        self.overlay = Gtk.Overlay()
+        self.overlay.add(root)
+        self.add(self.overlay)
 
         # ---- header ------------------------------------------------------ #
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -276,6 +314,21 @@ class ResonanceLabWindow(Gtk.Window):
         self.btn_light.connect("toggled", self._on_theme_toggled, "light")
         header.pack_start(toggle_box, False, False, 4)
 
+        self.btn_remote = Gtk.ToggleButton(label="LAN: OFF")
+        self.btn_remote.get_style_context().add_class("ghost")
+        self.btn_remote.set_valign(Gtk.Align.CENTER)
+        self.btn_remote.set_tooltip_text(
+            "LAN access: let your phone or another device open the web interface over your "
+            "local network or Tailscale — handy for recording with its microphone"
+        )
+        self.btn_remote.connect("toggled", self._on_lan_toggled)
+        header.pack_start(self.btn_remote, False, False, 0)
+
+        self.btn_addresses = self._ghost_button("Addresses…", "Show the LAN addresses again")
+        self.btn_addresses.set_no_show_all(True)
+        self.btn_addresses.connect("clicked", lambda *_: self._show_lan_popup())
+        header.pack_start(self.btn_addresses, False, False, 0)
+
         self.btn_output = self._ghost_button("Output…", "Choose where MP3 and PNG files are saved")
         self.btn_output.connect("clicked", self._on_choose_output)
         header.pack_start(self.btn_output, False, False, 0)
@@ -306,6 +359,64 @@ class ResonanceLabWindow(Gtk.Window):
         self.stack.set_visible_child_name("start")
 
         self._set_status(_esc("Ready — choose a voice file to analyse."), "info", spinner=False)
+
+        # ---- LAN address popup (in-app overlay, hidden until LAN is on) -- #
+        self._build_lan_popup()
+        self.overlay.add_overlay(self.lan_backdrop)
+
+    def _build_lan_popup(self) -> None:
+        self.lan_backdrop = Gtk.EventBox()
+        self.lan_backdrop.get_style_context().add_class("lan-backdrop")
+        self.lan_backdrop.set_no_show_all(True)
+
+        self.lan_wrap = Gtk.Grid()
+        self.lan_wrap.set_hexpand(True)
+        self.lan_wrap.set_vexpand(True)
+
+        self.lan_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.lan_card.get_style_context().add_class("lan-card")
+        self.lan_card.set_hexpand(True)
+        self.lan_card.set_vexpand(True)
+        self.lan_card.set_halign(Gtk.Align.CENTER)
+        self.lan_card.set_valign(Gtk.Align.CENTER)
+        self.lan_card.set_size_request(640, -1)
+        self.lan_card.set_margin_start(16)
+        self.lan_card.set_margin_end(16)
+
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.lan_title = Gtk.Label(
+            label="LAN: ON — open one of these addresses on your phone or another device",
+            xalign=0,
+        )
+        self.lan_title.get_style_context().add_class("lan-title")
+        self.lan_title.set_line_wrap(True)
+        self.lan_title.set_max_width_chars(52)
+        self.lan_title.set_hexpand(True)
+        head.pack_start(self.lan_title, True, True, 0)
+        self.btn_lan_close = Gtk.Button(label="✕")
+        self.btn_lan_close.get_style_context().add_class("lan-close")
+        self.btn_lan_close.set_tooltip_text("Close (LAN stays on)")
+        self.btn_lan_close.set_valign(Gtk.Align.START)
+        self.btn_lan_close.connect("clicked", lambda *_: self._close_lan_popup())
+        head.pack_start(self.btn_lan_close, False, False, 0)
+        self.lan_card.pack_start(head, False, False, 0)
+
+        self.lan_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.lan_card.pack_start(self.lan_rows, False, False, 0)
+
+        self.lan_note = Gtk.Label(xalign=0, wrap=True, max_width_chars=72)
+        self.lan_note.get_style_context().add_class("lan-note")
+        self.lan_card.pack_start(self.lan_note, False, False, 0)
+
+        hint = Gtk.Label(
+            label="Closing this panel keeps LAN on — switch it off with the “LAN: ON” button.",
+            xalign=0,
+        )
+        hint.get_style_context().add_class("lan-note")
+        self.lan_card.pack_start(hint, False, False, 0)
+
+        self.lan_wrap.attach(self.lan_card, 0, 0, 1, 1)
+        self.lan_backdrop.add(self.lan_wrap)
 
     def _ghost_button(self, label: str, tip: str) -> Gtk.Button:
         b = Gtk.Button(label=label)
@@ -422,6 +533,8 @@ class ResonanceLabWindow(Gtk.Window):
         self.logo.queue_draw()
         self.hero.queue_draw()
         self.report_view.set_theme(name)
+        if self._web_server is not None:
+            web.apply_theme(self._web_server, name)
 
         if persist:
             self.settings["theme"] = name
@@ -437,6 +550,228 @@ class ResonanceLabWindow(Gtk.Window):
                     self._show_done_status(self.report, note=f"report re-saved in {name} theme")
                 except OSError as exc:
                     self._set_status(_esc(f"Could not update {self.report.png_path.name}: {exc}"), "err")
+
+    # --------------------------------------------------------------- LAN -- #
+    def _on_lan_toggled(self, btn: Gtk.ToggleButton) -> None:
+        if self._syncing_lan:
+            return
+        if btn.get_active():
+            if not self._enable_lan(persist=True):
+                self._sync_lan_button(False)
+        else:
+            self._disable_lan(persist=True, announce=True)
+
+    def _sync_lan_button(self, on: bool) -> None:
+        self._syncing_lan = True
+        try:
+            self.btn_remote.set_active(on)
+            self.btn_remote.set_label("LAN: ON" if on else "LAN: OFF")
+        finally:
+            self._syncing_lan = False
+
+    def _enable_lan(self, persist: bool) -> bool:
+        if self._web_server is not None:
+            self._sync_lan_button(True)
+            self._show_lan_popup()
+            return True
+        try:
+            server = web.make_server(
+                port=web.DEFAULT_PORT, output_dir=self.output_dir,
+                theme=self.theme, remote_access=True,
+            )
+        except OSError as exc:
+            self._set_status(_esc(f"✕ Could not enable LAN access: {exc}"), "err")
+            return False
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.1},
+            daemon=True, name="resonance-lab-lan-web",
+        )
+        self._web_server = server
+        self._web_thread = thread
+        thread.start()
+        self._sync_lan_button(True)
+        self.btn_addresses.show()
+        if persist:
+            self.settings["remote_access"] = True
+            save_settings(self.settings)
+        self._show_lan_popup()
+        if persist:
+            self._set_status(
+                _esc("LAN is on — open an address from the popup on your phone or another device."),
+                "ok",
+            )
+        return True
+
+    def _disable_lan(self, persist: bool, announce: bool) -> None:
+        server, thread = self._web_server, self._web_thread
+        self._web_server = None
+        self._web_thread = None
+        removed = 0
+        if server is not None:
+            try:
+                removed = web.stop_server(server, thread)
+            except Exception as exc:  # noqa: BLE001
+                if announce:
+                    self._set_status(_esc(f"Could not stop the web server cleanly: {exc}"), "err")
+        self._sync_lan_button(False)
+        self.btn_addresses.hide()
+        self.lan_backdrop.hide()
+        if persist:
+            self.settings["remote_access"] = False
+            save_settings(self.settings)
+        if announce:
+            note = f" ({removed} temporary web output file(s) deleted)" if removed else ""
+            self._set_status(_esc(f"LAN is off — the web server stopped{note}."), "ok")
+
+    def _show_lan_popup(self, *_args) -> None:
+        if self._web_server is None:
+            return
+        self._refresh_lan_popup()
+        # lan_backdrop has no_show_all set (so the window's show_all never
+        # reveals it while off), so show it and its children explicitly.
+        self.lan_wrap.show_all()
+        self.lan_backdrop.show()
+
+    def _close_lan_popup(self) -> None:
+        self.lan_backdrop.hide()
+
+    def _on_key_press(self, _widget, event) -> bool:
+        if self.lan_backdrop.get_visible() and event.keyval == Gdk.KEY_Escape:
+            self._close_lan_popup()
+            return True
+        return False
+
+    def _refresh_lan_popup(self) -> None:
+        server = self._web_server
+        if server is None:
+            return
+        for child in self.lan_rows.get_children():
+            child.destroy()
+        port = server.server_address[1]
+        scheme = "https" if server.tls_enabled else "http"
+        rows = [(network.format_url("127.0.0.1", port, "http"), "This computer", "")]
+        for item in network.local_urls(port, scheme=scheme):
+            rows.append((item.url, item.label, ""))
+        if len(rows) == 1:
+            rows.append(("", "No network address found", "is Wi-Fi or Tailscale connected?"))
+        for url, label, hint in rows:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            lbl = Gtk.Label(label=label, xalign=0)
+            lbl.get_style_context().add_class("lan-label")
+            lbl.set_size_request(190, -1)
+            row.pack_start(lbl, False, False, 0)
+            if url:
+                entry = Gtk.Entry()
+                entry.set_text(url)
+                entry.set_editable(False)
+                entry.set_hexpand(True)
+                entry.get_style_context().add_class("lan-url")
+                entry.connect("focus-in-event", self._on_lan_entry_focus)
+                row.pack_start(entry, True, True, 0)
+                copy_btn = self._ghost_button("Copy", f"Copy {url}")
+                copy_btn.set_size_request(84, -1)   # room for the wider "Copied" label
+                copy_btn.connect("clicked", self._on_copy_url, url)
+                row.pack_start(copy_btn, False, False, 0)
+            else:
+                h = Gtk.Label(label=hint, xalign=0)
+                h.get_style_context().add_class("hint")
+                row.pack_start(h, True, True, 0)
+            self.lan_rows.pack_start(row, False, False, 0)
+        if server.tls_enabled:
+            note = ("Use an https:// address on another device and accept the browser's one-time "
+                    "certificate warning (self-signed) to allow microphone recording. "
+                    "Anyone on that network can use this page while LAN is on.")
+        else:
+            note = ("Anyone on that network can use this page while LAN is on. "
+                    "Microphone recording on another device needs HTTPS (openssl was not found).")
+        self.lan_note.set_text(note)
+
+    @staticmethod
+    def _on_lan_entry_focus(entry: Gtk.Entry, _event) -> bool:
+        GLib.idle_add(entry.select_region, 0, -1)
+        return False
+
+    def _on_copy_url(self, btn: Gtk.Button, url: str) -> None:
+        try:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(url, -1)
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(_esc(f"Could not copy the address: {exc}"), "err")
+            return
+        self._set_status(_esc(f"Copied {url}"), "ok")
+        self._flash_copied(btn)
+
+    # "Copied" feedback on a copy button: white text on a button whose
+    # background fades in and out green.
+    _COPY_FADE_IN = 0.18
+    _COPY_HOLD = 0.95
+    _COPY_FADE_OUT = 0.45
+
+    def _flash_copied(self, btn: Gtk.Button) -> None:
+        self._cancel_copy_flash(btn)
+        provider = Gtk.CssProvider()
+        ctx = btn.get_style_context()
+        ctx.add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        ctx.add_class("copied-flash")
+        btn.set_label("Copied")
+        base = render._rgb(UI[self.theme]["btn_bg"])
+        green = render._rgb(UI[self.theme]["copy_bg"])
+        fade_in, hold, fade_out = self._COPY_FADE_IN, self._COPY_HOLD, self._COPY_FADE_OUT
+        total = fade_in + hold + fade_out
+        started = time.monotonic()
+
+        def paint(alpha: float) -> None:
+            r, g, b = (round((base[i] + (green[i] - base[i]) * alpha) * 255) for i in range(3))
+            css = ("button.ghost.copied-flash { background-image: none; "
+                   f"background-color: rgb({r}, {g}, {b}); color: #ffffff; }}")
+            provider.load_from_data(css.encode("utf-8"))
+
+        def tick() -> bool:
+            try:
+                alive = btn.get_realized() and btn.get_mapped()
+            except Exception:
+                alive = False
+            if not alive:
+                btn._copied_timer = None
+                try:
+                    self._cancel_copy_flash(btn)   # popup closed / rows rebuilt
+                except Exception:
+                    pass
+                return False
+            t = time.monotonic() - started
+            if t >= total:
+                self._cancel_copy_flash(btn)
+                return False
+            if t < fade_in:
+                a = t / fade_in
+            elif t < fade_in + hold:
+                a = 1.0
+            else:
+                a = max(0.0, 1.0 - (t - fade_in - hold) / fade_out)
+            a = max(0.0, min(1.0, a * a * (3.0 - 2.0 * a)))   # smoothstep
+            paint(a)
+            return True
+
+        paint(0.0)
+        btn._copied_provider = provider
+        btn._copied_timer = GLib.timeout_add(30, tick)
+
+    def _cancel_copy_flash(self, btn: Gtk.Button) -> None:
+        timer = getattr(btn, "_copied_timer", None)
+        if timer:
+            GLib.source_remove(timer)
+        btn._copied_timer = None
+        provider = getattr(btn, "_copied_provider", None)
+        if provider is not None:
+            try:
+                btn.get_style_context().remove_provider(provider)
+            except Exception:
+                pass
+        btn._copied_provider = None
+        try:
+            btn.get_style_context().remove_class("copied-flash")
+            btn.set_label("Copy")
+        except Exception:
+            pass
 
     # -------------------------------------------------------------- status -- #
     def _set_status(self, markup: str, kind: str = "info", spinner: bool = False) -> None:
@@ -536,6 +871,8 @@ class ResonanceLabWindow(Gtk.Window):
             self.output_dir = Path(folder)
             self.settings["output_dir"] = str(self.output_dir)
             save_settings(self.settings)
+            if self._web_server is not None:
+                self._web_server.output_dir = self.output_dir
             self._set_status(_esc(f"Output folder set to {_tildify(self.output_dir)}"), "ok")
 
     def _on_open_folder(self, _btn) -> None:
