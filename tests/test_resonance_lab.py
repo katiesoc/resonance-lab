@@ -1,0 +1,735 @@
+"""Tests for Resonance Lab core: pitch tracking, media conversion, rendering, CLI.
+
+Run with:  python3 -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+import wave
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import cairo  # noqa: E402
+
+from rl_core import media, pipeline, pitch, render, settings, web  # noqa: E402
+from rl_core.pipeline import analyze_file  # noqa: E402
+
+SR = pitch.SR
+HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+# --------------------------------------------------------------------------- #
+#  Synthetic voice helpers (no real recordings are ever used)
+# --------------------------------------------------------------------------- #
+
+def synth_voice(f0: float | np.ndarray, dur: float, sr: int = 16000,
+                noise: float = 0.012, seed: int = 0) -> np.ndarray:
+    """Harmonic voice-like signal with optional noise."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(dur * sr)) / sr
+    f0_arr = np.full(t.size, float(f0)) if np.isscalar(f0) else np.asarray(f0, dtype=float)
+    phase = 2 * np.pi * np.cumsum(f0_arr) / sr
+    x = np.zeros_like(t)
+    for k in range(1, 16):
+        if k * f0_arr.max() > sr / 2 - 500:
+            break
+        x += (1.0 / k ** 1.25) * np.sin(k * phase + 0.3 * k)
+    x *= 0.25
+    x += noise * rng.standard_normal(t.size)
+    return x
+
+
+def write_wav(path: Path, x: np.ndarray, sr: int = 16000) -> Path:
+    pcm = (np.clip(x, -1.0, 1.0) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+    return path
+
+
+# --------------------------------------------------------------------------- #
+#  Pitch tracking
+# --------------------------------------------------------------------------- #
+
+class PitchTests(unittest.TestCase):
+    def test_steady_tones_across_range(self):
+        expected = {70.0: "Masculine", 110.0: "Masculine", 150.0: "Masculine",
+                    170.0: "Androgynous", 220.0: "Feminine", 300.0: "Feminine"}
+        for f, zone in expected.items():
+            with self.subTest(f0=f):
+                r = pitch.analyze_pitch(synth_voice(f, 1.5, seed=int(f)))
+                self.assertAlmostEqual(r.median_f0, f, delta=max(0.5, f * 0.01))
+                self.assertEqual(r.zone_name, zone)
+                self.assertGreater(r.voiced_ratio, 0.85)
+
+    def test_vibrato_track_follows_contour(self):
+        sr = SR
+        t = np.arange(int(2.0 * sr)) / sr
+        f_curve = 215 + 6 * np.sin(2 * np.pi * 5.5 * t)
+        r = pitch.analyze_pitch(synth_voice(f_curve, 2.0, sr=sr, seed=1))
+        self.assertAlmostEqual(r.median_f0, 215.0, delta=2.0)
+        self.assertAlmostEqual(r.p10, 209.5, delta=2.5)
+        self.assertAlmostEqual(r.p90, 220.5, delta=2.5)
+
+    def test_silence_and_noise_are_unvoiced(self):
+        sr = SR
+        rng = np.random.default_rng(2)
+        silence = np.zeros(int(0.6 * sr))
+        noise = 0.05 * rng.standard_normal(int(0.6 * sr))
+        voiced = synth_voice(170.0, 1.5, seed=3)
+        r = pitch.analyze_pitch(np.concatenate([silence, noise, voiced, silence]))
+        self.assertAlmostEqual(r.median_f0, 170.0, delta=1.5)
+        self.assertEqual(r.zone_name, "Androgynous")
+        # only the 1.5 s voiced section (with short fade margins) counts as voiced
+        self.assertGreater(r.voiced_seconds, 1.2)
+        self.assertLess(r.voiced_seconds, 1.65)
+        self.assertLess(r.voiced_ratio, 0.65)
+        # no voiced frames inside the pure silence
+        self.assertTrue(np.all(np.isnan(r.f0[r.times < 0.55])))
+
+    def test_weak_fundamental_not_octave_up(self):
+        sr = SR
+        t = np.arange(3 * sr) / sr
+        ph = 2 * np.pi * 120 * t
+        x = (0.1 * np.sin(ph) + 0.5 * np.sin(2 * ph + 0.4) + 0.35 * np.sin(3 * ph + 1.1)
+             + 0.2 * np.sin(4 * ph) + 0.015 * np.random.default_rng(9).standard_normal(t.size))
+        r = pitch.analyze_pitch(x)
+        self.assertAlmostEqual(r.median_f0, 120.0, delta=2.0)
+
+    def test_glide_crosses_zones(self):
+        sr = SR
+        t = np.arange(int(3.0 * sr)) / sr
+        f_curve = np.interp(t, [0, 1.5, 3.0], [130, 130, 240])
+        r = pitch.analyze_pitch(synth_voice(f_curve, 3.0, seed=4))
+        self.assertAlmostEqual(sum(r.zone_shares), 1.0, places=6)
+        self.assertGreater(r.zone_shares[0], 0.4)   # starts masculine
+        self.assertGreater(r.zone_shares[2], 0.2)   # ends feminine
+        self.assertLess(r.p10, 145)
+        self.assertGreater(r.p90, 210)
+
+    def test_stats_consistency(self):
+        r = pitch.analyze_pitch(synth_voice(185.0, 2.0, seed=5))
+        v = r.voiced_f0
+        self.assertEqual(v.size, int(np.sum(~np.isnan(r.f0))))
+        self.assertAlmostEqual(r.median_f0, float(np.median(v)), places=6)
+        self.assertLessEqual(r.min_f0, r.p10)
+        self.assertLessEqual(r.p10, r.median_f0)
+        self.assertLessEqual(r.median_f0, r.p90)
+        self.assertLessEqual(r.p90, r.max_f0)
+        self.assertLessEqual(r.voiced_seconds, r.duration)
+        self.assertEqual(len(r.times), r.f0.size)
+        self.assertAlmostEqual(sum(r.zone_shares), 1.0, places=6)
+
+    def test_no_voiced_speech_raises(self):
+        with self.assertRaises(pitch.PitchError):
+            pitch.analyze_pitch(np.zeros(SR))
+        with self.assertRaises(pitch.PitchError):
+            pitch.analyze_pitch(np.zeros(0))
+
+    def test_stereo_is_downmixed_by_decoder_not_here(self):
+        # analyze_pitch works on any 1-D signal; a 2-D array must raise cleanly
+        with self.assertRaises(Exception):
+            pitch.analyze_pitch(np.zeros((2, 1600)))
+
+
+# --------------------------------------------------------------------------- #
+#  Media handling
+# --------------------------------------------------------------------------- #
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg/ffprobe not installed")
+class MediaTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="resonance-lab-test-")
+        cls.dir = Path(cls.tmp.name)
+        sr = 44100
+        t = np.arange(int(4.0 * sr)) / sr
+        f = 205 + 8 * np.sin(2 * np.pi * 3 * t)
+        cls.wav = write_wav(cls.dir / "voice_femme.wav", synth_voice(f, 4.0, sr=sr, seed=11), sr)
+        # MP4 with a video track + AAC audio (like a phone recording)
+        cls.mp4 = cls.dir / "clip.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y",
+             "-f", "lavfi", "-i", "color=c=0x203040:s=160x120:r=15:d=4",
+             "-i", str(cls.wav), "-shortest",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+             str(cls.mp4)],
+            check=True,
+        )
+        # MP3 version
+        cls.mp3 = cls.dir / "voice_femme.mp3"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", str(cls.wav),
+             "-c:a", "libmp3lame", "-b:a", "128k", str(cls.mp3)],
+            check=True,
+        )
+        # Video with no audio track
+        cls.silent_mp4 = cls.dir / "silent.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+             "-i", "color=c=black:s=64x64:r=10:d=1", "-c:v", "libx264",
+             str(cls.silent_mp4)],
+            check=True,
+        )
+        cls.junk = cls.dir / "not_media.txt"
+        cls.junk.write_text("this is not a media file")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_probe_mp4(self):
+        info = media.probe(self.mp4)
+        self.assertTrue(info.has_audio)
+        self.assertTrue(info.has_video)
+        self.assertAlmostEqual(info.duration, 4.0, delta=0.25)
+        self.assertEqual(info.audio_codec, "aac")
+
+    def test_probe_mp3_ignores_cover_art(self):
+        info = media.probe(self.mp3)
+        self.assertTrue(info.has_audio)
+        self.assertFalse(info.has_video)
+
+    def test_decode_length(self):
+        x = media.decode_mono(self.mp4)
+        self.assertEqual(x.dtype, np.float64)
+        self.assertAlmostEqual(x.size / SR, 4.0, delta=0.15)
+        self.assertLess(np.max(np.abs(x)), 1.5)
+
+    def test_mp4_to_mp3_conversion(self):
+        dest = self.dir / "converted" / "clip.mp3"
+        media.convert_to_mp3(self.mp4, dest)
+        self.assertTrue(dest.exists())
+        info = media.probe(dest)
+        self.assertTrue(info.has_audio)
+        self.assertFalse(info.has_video)               # video track stripped
+        self.assertIn("mp3", (info.container or ""))
+        self.assertAlmostEqual(info.duration, 4.0, delta=0.25)
+        # decoded copy has the same length as the source
+        a = media.decode_mono(self.mp4)
+        b = media.decode_mono(dest)
+        self.assertAlmostEqual(a.size / SR, b.size / SR, delta=0.1)
+
+    def test_silent_video_has_no_audio(self):
+        info = media.probe(self.silent_mp4)
+        self.assertFalse(info.has_audio)
+        self.assertTrue(info.has_video)
+        with self.assertRaises(media.MediaError):
+            media.decode_mono(self.silent_mp4)
+
+    def test_junk_file_raises_media_error(self):
+        with self.assertRaises(media.MediaError):
+            media.probe(self.junk)
+
+
+# --------------------------------------------------------------------------- #
+#  Rendering
+# --------------------------------------------------------------------------- #
+
+class RenderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="resonance-lab-render-")
+        cls.dir = Path(cls.tmp.name)
+        t = np.arange(int(3.0 * SR)) / SR
+        f = np.interp(t, [0, 1.5, 3.0], [135, 170, 235])
+        cls.result = pitch.analyze_pitch(synth_voice(f, 3.0, seed=21))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    @staticmethod
+    def _bg_pixel(path: Path) -> tuple[int, int, int]:
+        surface = cairo.ImageSurface.create_from_png(str(path))
+        data = surface.get_data()
+        b, g, r, _a = data[0:4]            # ARGB32 is B,G,R,A on little-endian
+        return r, g, b
+
+    def test_png_created_dark_and_light(self):
+        for theme, expected_bg in (("dark", (0x0b, 0x0e, 0x15)), ("light", (0xee, 0xf1, 0xf8))):
+            with self.subTest(theme=theme):
+                out = self.dir / f"report_{theme}.png"
+                render.render_report_png(out, self.result, filename="voice_clip.mp4", theme=theme)
+                self.assertTrue(out.exists())
+                self.assertEqual(out.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+                surface = cairo.ImageSurface.create_from_png(str(out))
+                self.assertEqual((surface.get_width(), surface.get_height()), (1600, 1000))
+                self.assertEqual(self._bg_pixel(out), expected_bg)
+
+    def test_long_track_decimation_path(self):
+        long = pitch.analyze_pitch(synth_voice(200.0, 45.0, seed=22))
+        self.assertGreater(long.f0.size, 4000)
+        out = self.dir / "long.png"
+        render.render_report_png(out, long, filename="long_recording.wav", theme="dark")
+        self.assertTrue(out.exists())
+
+    def test_icon(self):
+        icon = render.make_icon(self.dir / "icon.png", 128)
+        self.assertEqual(icon.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+
+# --------------------------------------------------------------------------- #
+#  Session outputs are wiped when the app closes
+# --------------------------------------------------------------------------- #
+
+class SessionFilesTests(unittest.TestCase):
+    def test_track_purge_keeps_user_files(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory(prefix="resonance-lab-session-") as tmp:
+            d = Path(tmp)
+            png = d / "clip_pitch.png"
+            mp3 = d / "clip.mp3"
+            src_mp3 = d / "my_source.mp3"
+            kept = d / "saved_copy.png"
+            for p, data in ((png, b"png"), (mp3, b"mp3"), (src_mp3, b"src"), (kept, b"keep")):
+                p.write_bytes(data)
+
+            session = pipeline.SessionFiles()
+            # generated PNG + converted MP3 -> tracked
+            session.track_report(SimpleNamespace(png_path=png, mp3_path=mp3, converted_to_mp3=True))
+            # an MP3 the user supplied is NOT app output -> never tracked
+            session.track_report(SimpleNamespace(png_path=None, mp3_path=src_mp3, converted_to_mp3=False))
+            # an explicit "Save PNG as" copy is untracked again
+            session.track(kept)
+            session.untrack(kept)
+
+            tracked = session.files()
+            self.assertIn(png, tracked)
+            self.assertIn(mp3, tracked)
+            self.assertNotIn(src_mp3, tracked)
+            self.assertNotIn(kept, tracked)
+
+            self.assertEqual(session.purge(), 2)
+            self.assertFalse(png.exists())
+            self.assertFalse(mp3.exists())
+            self.assertTrue(src_mp3.exists())
+            self.assertTrue(kept.exists())
+            self.assertEqual(session.files(), [])
+            self.assertEqual(session.purge(), 0)   # second purge is a no-op
+
+
+# --------------------------------------------------------------------------- #
+#  Pipeline + CLI
+# --------------------------------------------------------------------------- #
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg/ffprobe not installed")
+class PipelineCliTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="resonance-lab-pipe-")
+        cls.dir = Path(cls.tmp.name)
+        sr = 44100
+        wav = write_wav(cls.dir / "talk.wav", synth_voice(215.0, 4.0, sr=sr, seed=31), sr)
+        cls.mp4 = cls.dir / "talk.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=96x96:r=10:d=4",
+             "-i", str(wav), "-shortest", "-c:v", "mpeg4", "-c:a", "aac", str(cls.mp4)],
+            check=True,
+        )
+        cls.mp3 = cls.dir / "talk.mp3"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", str(wav), "-c:a", "libmp3lame", str(cls.mp3)],
+            check=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_mp4_pipeline_produces_png_and_mp3(self):
+        out_dir = self.dir / "out1"
+        stages: list[str] = []
+        report = analyze_file(self.mp4, output_dir=out_dir, theme="dark", progress=stages.append)
+        self.assertTrue(report.png_path and report.png_path.exists())
+        self.assertTrue(report.mp3_path and report.mp3_path.exists())
+        self.assertEqual(report.mp3_path.name, "talk.mp3")
+        self.assertEqual(report.png_path.name, "talk_pitch.png")
+        self.assertTrue(report.converted_to_mp3)
+        self.assertEqual(report.theme, "dark")
+        self.assertAlmostEqual(report.result.median_f0, 215.0, delta=3.0)
+        self.assertEqual(report.result.zone_name, "Feminine")
+        self.assertIn("Converting to MP3…", stages)
+        self.assertIn("Done", stages)
+        # converted MP3 is real MP3 audio
+        info = media.probe(report.mp3_path)
+        self.assertTrue(info.has_audio and not info.has_video)
+
+    def test_mp3_source_is_not_reconverted(self):
+        out_dir = self.dir / "out2"
+        report = analyze_file(self.mp3, output_dir=out_dir)
+        self.assertFalse(report.converted_to_mp3)
+        self.assertTrue(report.source_was_mp3)
+        self.assertEqual(report.mp3_path, self.mp3)
+        self.assertTrue(report.png_path.exists())
+
+    def test_skip_options(self):
+        out_dir = self.dir / "out3"
+        report = analyze_file(self.mp4, output_dir=out_dir, make_mp3=False, save_png=False)
+        self.assertIsNone(report.mp3_path)
+        self.assertIsNone(report.png_path)
+        self.assertFalse(out_dir.exists() and any(out_dir.iterdir()))
+
+    def test_light_theme(self):
+        out_dir = self.dir / "out4"
+        report = analyze_file(self.mp4, output_dir=out_dir, theme="light")
+        surface = cairo.ImageSurface.create_from_png(str(report.png_path))
+        data = surface.get_data()
+        self.assertEqual(tuple(data[0:3][::-1]), (0xee, 0xf1, 0xf8))
+
+    def test_cli_json(self):
+        out_dir = self.dir / "out5"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "resonance_lab.py"), "analyze", str(self.mp4),
+             "--out", str(out_dir), "--theme", "dark", "--json"],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertAlmostEqual(data["median_hz"], 215.0, delta=3.0)
+        self.assertEqual(data["voice_range"], "Feminine")
+        self.assertTrue(data["converted_to_mp3"])
+        self.assertTrue(Path(data["png"]).exists())
+        self.assertTrue(Path(data["mp3"]).exists())
+        self.assertAlmostEqual(sum(data["zone_shares"].values()), 1.0, places=3)
+
+    def test_cli_missing_file(self):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "resonance_lab.py"), "analyze", str(self.dir / "nope.mp4")],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("doesn't exist", proc.stderr)
+
+    def test_cli_version(self):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "resonance_lab.py"), "--version"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Resonance Lab", proc.stdout)
+
+
+# --------------------------------------------------------------------------- #
+#  Local web interface
+# --------------------------------------------------------------------------- #
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg/ffprobe not installed")
+class WebTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="resonance-lab-web-test-")
+        cls.dir = Path(cls.tmp.name)
+        # keep the real user settings file untouched
+        cls._orig_config_path = settings.config_path
+        settings.config_path = lambda: cls.dir / "settings.json"
+
+        sr = 44100
+        wav_path = write_wav(cls.dir / "src.wav", synth_voice(215.0, 3.0, sr=sr, seed=41), sr)
+        cls.wav_bytes = wav_path.read_bytes()
+        mp3_path = cls.dir / "src.mp3"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", str(wav_path), "-c:a", "libmp3lame", str(mp3_path)],
+            check=True,
+        )
+        cls.mp3_bytes = mp3_path.read_bytes()
+        cls.out_dir = cls.dir / "output"
+
+        cls.server = web.make_server(0, output_dir=cls.out_dir, theme="dark")
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(
+            target=cls.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True,
+        )
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+        settings.config_path = cls._orig_config_path
+        cls.tmp.cleanup()
+
+    # -- helpers ----------------------------------------------------------- #
+
+    def _req(self, method, path, data=None, headers=None):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=data, method=method, headers=headers or {},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read()
+
+    def _post_json(self, path, obj, with_header=True):
+        headers = {"Content-Type": "application/json"}
+        if with_header:
+            headers["X-Resonance-Lab"] = "1"
+        return self._req("POST", path, json.dumps(obj).encode(), headers)
+
+    def _upload(self, name, payload, theme="dark"):
+        status, _h, body = self._req(
+            "POST", f"/api/process?name={urllib.request.quote(name)}&theme={theme}",
+            data=payload, headers={"X-Resonance-Lab": "1", "Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(status, 200, body)
+        return json.loads(body)["id"]
+
+    def _wait(self, job_id, timeout=40.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            status, _h, body = self._req("GET", f"/api/job/{job_id}")
+            self.assertEqual(status, 200)
+            job = json.loads(body)
+            if job["state"] != "working":
+                return job
+            time.sleep(0.1)
+        self.fail("job did not finish in time")
+
+    # -- tests ------------------------------------------------------------- #
+
+    def test_static_pages(self):
+        status, headers, body = self._req("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers["Content-Type"])
+        self.assertIn(b"Results Finished", body)
+        self.assertIn(b">Process<", body)
+        self.assertIn(b"Resonance Lab", body)
+        for path, ctype in (("/style.css", "text/css"), ("/app.js", "text/javascript"),
+                            ("/icon.png", "image/png")):
+            status, headers, body = self._req("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertIn(ctype, headers["Content-Type"])
+            self.assertGreater(len(body), 100)
+        # nothing else is exposed (no directory traversal / source files)
+        for path in ("/../rl_core/gui.py", "/rl_core/gui.py", "/api/nope"):
+            status, _h, _b = self._req("GET", path)
+            self.assertEqual(status, 404, path)
+
+    def test_host_and_header_guards(self):
+        # foreign Host header (DNS-rebinding style) is refused
+        status, _h, _b = self._req("GET", "/api/settings", headers={"Host": "evil.example"})
+        self.assertEqual(status, 403)
+        # POSTs without the custom header are refused
+        status, _h, _b = self._req("POST", "/api/theme", json.dumps({"theme": "light"}).encode(),
+                                   headers={"Content-Type": "application/json"})
+        self.assertEqual(status, 403)
+        status, _h, _b = self._req("POST", "/api/process?name=x.wav", data=b"123",
+                                   headers={"Content-Type": "application/octet-stream"})
+        self.assertEqual(status, 403)
+        # empty upload is rejected
+        status, _h, _b = self._req("POST", "/api/process?name=x.wav", data=b"",
+                                   headers={"X-Resonance-Lab": "1"})
+        self.assertEqual(status, 411)
+
+    def test_settings_reports_saved_theme(self):
+        status, _h, body = self._req("GET", "/api/settings")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["theme"], "dark")
+        self.assertIn("output", data["output_dir"])
+
+    def test_process_wav_end_to_end(self):
+        job_id = self._upload("my voice.wav", self.wav_bytes, theme="dark")
+        job = self._wait(job_id)
+        self.assertEqual(job["state"], "done", job.get("error"))
+        r = job["result"]
+        self.assertAlmostEqual(r["median_hz"], 215.0, delta=3.0)
+        self.assertEqual(r["voice_range"], "Feminine")
+        self.assertEqual(r["zone_index"], 2)
+        self.assertTrue(r["converted_to_mp3"])
+        self.assertTrue(r["png_url"].endswith("/report.png"))
+        self.assertTrue(r["mp3_url"].endswith("/audio.mp3"))
+        self.assertEqual(r["png_name"], "my voice_pitch.png")
+        self.assertEqual(r["mp3_name"], "my voice.mp3")
+        # files really exist in the output folder
+        self.assertTrue((self.out_dir / "my voice_pitch.png").exists())
+        self.assertTrue((self.out_dir / "my voice.mp3").exists())
+
+        # report image
+        status, headers, png = self._req("GET", r["png_url"])
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "image/png")
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        png_path = self.dir / "downloaded.png"
+        png_path.write_bytes(png)
+        surface = cairo.ImageSurface.create_from_png(str(png_path))
+        self.assertEqual((surface.get_width(), surface.get_height()), (1600, 1000))
+
+        # converted mp3 download
+        status, headers, mp3 = self._req("GET", r["mp3_url"])
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "audio/mpeg")
+        self.assertIn("attachment", headers.get("Content-Disposition", ""))
+        mp3_path = self.dir / "downloaded.mp3"
+        mp3_path.write_bytes(mp3)
+        info = media.probe(mp3_path)
+        self.assertTrue(info.has_audio and not info.has_video)
+        self.assertIn("mp3", info.container or "")
+
+        # recent jobs list mentions it
+        status, _h, body = self._req("GET", "/api/jobs")
+        jobs = json.loads(body)["jobs"]
+        mine = [j for j in jobs if j["id"] == job_id]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["result"]["voice_range"], "Feminine")
+
+    def test_process_mp3_source_keeps_copy(self):
+        job_id = self._upload("already.mp3", self.mp3_bytes)
+        job = self._wait(job_id)
+        self.assertEqual(job["state"], "done", job.get("error"))
+        r = job["result"]
+        self.assertTrue(r["source_was_mp3"])
+        self.assertFalse(r["converted_to_mp3"])
+        self.assertTrue((self.out_dir / "already.mp3").exists())
+        status, _h, body = self._req("GET", r["mp3_url"])
+        self.assertEqual(status, 200)
+        self.assertEqual(body, self.mp3_bytes)
+
+    def test_bad_upload_reports_friendly_error(self):
+        job_id = self._upload("notes.txt", b"definitely not audio")
+        job = self._wait(job_id)
+        self.assertEqual(job["state"], "error")
+        self.assertIn("Could not read this file", job["error"])
+
+    def test_outputs_are_tracked_for_privacy_wipe(self):
+        job_id = self._upload("wipe_check.wav", self.wav_bytes)
+        job = self._wait(job_id)
+        self.assertEqual(job["state"], "done")
+        tracked = {p.name for p in self.server.session_files.files()}
+        self.assertIn("wipe_check_pitch.png", tracked)
+        self.assertIn("wipe_check.mp3", tracked)
+        # the source recordings of the test suite are never tracked
+        self.assertNotIn("src.wav", tracked)
+        self.assertNotIn("src.mp3", tracked)
+
+    def test_bye_shuts_down_server_and_outputs_are_purged(self):
+        out_dir = self.dir / "out_throwaway"
+        srv = web.make_server(0, output_dir=out_dir, theme="dark")
+        srv.idle_shutdown_delay = 0.5
+        port = srv.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True,
+        )
+        thread.start()
+
+        def req(method, path, data=None, headers=None):
+            r = urllib.request.Request(base + path, data=data, method=method, headers=headers or {})
+            try:
+                with urllib.request.urlopen(r, timeout=30) as resp:
+                    return resp.status, resp.read()
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.read()
+
+        try:
+            # the page gets a secret session token with its settings
+            status, body = req("GET", "/api/settings")
+            self.assertEqual(status, 200)
+            token = json.loads(body)["session_token"]
+            self.assertGreaterEqual(len(token), 16)
+
+            # run a job -> outputs exist and are tracked
+            status, body = req(
+                "POST", "/api/process?name=bye_test.wav", data=self.wav_bytes,
+                headers={"X-Resonance-Lab": "1", "Content-Type": "application/octet-stream"},
+            )
+            self.assertEqual(status, 200)
+            job_id = json.loads(body)["id"]
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                status, body = req("GET", f"/api/job/{job_id}")
+                if json.loads(body)["state"] != "working":
+                    break
+                time.sleep(0.1)
+            self.assertEqual(json.loads(body)["state"], "done")
+            png = out_dir / "bye_test_pitch.png"
+            mp3 = out_dir / "bye_test.mp3"
+            self.assertTrue(png.exists() and mp3.exists())
+            self.assertEqual({png, mp3}, set(srv.session_files.files()))
+
+            # wrong token: refused, server keeps running
+            status, _b = req("POST", "/api/bye", json.dumps({"token": "wrong"}).encode(),
+                             headers={"Content-Type": "application/json"})
+            self.assertEqual(status, 403)
+            time.sleep(0.7)
+            self.assertTrue(thread.is_alive())
+
+            # a tab RELOAD sends bye then immediately loads the page again -> stays up
+            status, _b = req("POST", "/api/bye", json.dumps({"token": token}).encode(),
+                             headers={"Content-Type": "application/json"})
+            self.assertEqual(status, 200)
+            time.sleep(0.1)
+            status, _b = req("GET", "/")
+            self.assertEqual(status, 200)
+            time.sleep(0.8)
+            self.assertTrue(thread.is_alive(), "a fresh page load must cancel the shutdown")
+
+            # closing the tab: bye with no follow-up request -> server stops itself
+            status, _b = req("POST", "/api/bye", json.dumps({"token": token}).encode(),
+                             headers={"Content-Type": "application/json"})
+            self.assertEqual(status, 200)
+            thread.join(timeout=6)
+            self.assertFalse(thread.is_alive(), "server should stop after /api/bye")
+
+            # run_web's finally block then wipes the tracked outputs
+            self.assertEqual(srv.session_files.purge(), 2)
+            self.assertFalse(png.exists())
+            self.assertFalse(mp3.exists())
+        finally:
+            srv.cancel_idle_shutdown()
+            srv.server_close()
+
+    def test_theme_change_rerenders_reports(self):
+        job_id = self._upload("theme_test.wav", self.wav_bytes, theme="dark")
+        job = self._wait(job_id)
+        self.assertEqual(job["state"], "done")
+        rev_before = job["rev"]
+        png_file = self.out_dir / "theme_test_pitch.png"
+
+        def bg():
+            surface = cairo.ImageSurface.create_from_png(str(png_file))
+            data = surface.get_data()
+            b, g, r, _a = data[0:4]
+            return r, g, b
+
+        self.assertEqual(bg(), (0x0b, 0x0e, 0x15))
+        status, _h, body = self._post_json("/api/theme", {"theme": "light"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["theme"], "light")
+        self.assertEqual(bg(), (0xee, 0xf1, 0xf8))
+        saved = json.loads((self.dir / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["theme"], "light")
+        # a per-run --out test folder must never be persisted as the output folder
+        self.assertNotEqual(saved.get("output_dir"), str(self.out_dir))
+        status, _h, body = self._req("GET", f"/api/job/{job_id}")
+        self.assertGreater(json.loads(body)["rev"], rev_before)
+        # invalid theme rejected
+        status, _h, _b = self._post_json("/api/theme", {"theme": "neon"})
+        self.assertEqual(status, 400)
+        # restore dark for any later tests
+        status, _h, _b = self._post_json("/api/theme", {"theme": "dark"})
+        self.assertEqual(status, 200)
+        self.assertEqual(bg(), (0x0b, 0x0e, 0x15))
+
+
+if __name__ == "__main__":
+    unittest.main()

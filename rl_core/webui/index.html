@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Resonance Lab — Private Pitch Analyzer</title>
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 48 48" aria-hidden="true">
+      <defs>
+        <linearGradient id="logoGrad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#4ea6ff"/><stop offset="50%" stop-color="#b58cff"/><stop offset="100%" stop-color="#ff6db3"/>
+        </linearGradient>
+      </defs>
+      <rect x="1" y="1" width="46" height="46" rx="12.5" fill="url(#logoGrad)"/>
+      <polyline points="8.2,30.7 15.4,20.6 21.6,27.8 28.3,13 34.1,25 39.8,19.7" fill="none"
+                stroke="#ffffff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <div class="brand-text">
+      <h1>Resonance Lab</h1>
+      <p>Private pitch analysis · nothing is ever played aloud</p>
+    </div>
+  </div>
+  <div class="theme-toggle" role="group" aria-label="Report theme">
+    <button id="btn-dark" type="button" class="active" aria-pressed="true" title="Dark mode report">Dark</button>
+    <button id="btn-light" type="button" aria-pressed="false" title="Light mode report">Light</button>
+  </div>
+</header>
+
+<main>
+
+  <!-- ============================== START ============================== -->
+  <section id="panel-start" class="panel">
+    <div class="card start-card">
+      <svg class="hero-art" viewBox="0 0 480 116" role="img" aria-label="Stylised pitch contour rising from the masculine through androgynous into the feminine range">
+        <defs>
+          <linearGradient id="heroGrad" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stop-color="#4ea6ff"/><stop offset="50%" stop-color="#b58cff"/><stop offset="100%" stop-color="#ff6db3"/>
+          </linearGradient>
+          <clipPath id="heroClip"><rect x="0" y="0" width="480" height="116" rx="14"/></clipPath>
+        </defs>
+        <g clip-path="url(#heroClip)">
+          <rect x="0" y="0" width="480" height="116" fill="var(--card2)"/>
+          <rect x="0" y="73.3" width="480" height="24.6" fill="var(--masculine)" opacity="0.15"/>
+          <rect x="0" y="67.2" width="480" height="6.1" fill="var(--androgynous)" opacity="0.18"/>
+          <rect x="0" y="27.3" width="480" height="39.9" fill="var(--feminine)" opacity="0.15"/>
+          <path d="M 14 84 C 44 80, 60 87, 88 83 S 128 78, 158 81 S 196 74, 224 71 S 268 62, 300 60 S 350 55, 386 56 S 436 50, 466 51"
+                fill="none" stroke="url(#heroGrad)" stroke-width="9" stroke-linecap="round" opacity="0.18"/>
+          <path d="M 14 84 C 44 80, 60 87, 88 83 S 128 78, 158 81 S 196 74, 224 71 S 268 62, 300 60 S 350 55, 386 56 S 436 50, 466 51"
+                fill="none" stroke="url(#heroGrad)" stroke-width="2.8" stroke-linecap="round"/>
+        </g>
+        <rect x="0.5" y="0.5" width="479" height="115" rx="13.5" fill="none" stroke="var(--border)"/>
+      </svg>
+
+      <h2>Check your voice pitch — privately.</h2>
+      <p class="lede">Pick a voice or video file, press <b>Process</b>, and Resonance Lab measures your pitch on this
+        device, converts it to MP3 automatically and saves a PNG graph — nothing is ever played aloud.</p>
+
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Choose a voice or video file, or drop one here">
+        <input type="file" id="file-input" hidden
+               accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.ogg,.oga,.opus,.flac,.wma,.mp4,.m4v,.mov,.mkv,.webm,.avi,.3gp,.ts">
+        <div id="dz-empty" class="dz-empty">
+          <svg class="dz-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 16V4m0 0L7 9m5-5l5 5M4 20h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <div class="dz-title">Drop a voice or video file here</div>
+          <div class="dz-sub">or <span class="link">browse files</span> &nbsp;·&nbsp; MP4 · MOV · MP3 · WAV · M4A · OGG · FLAC · WEBM</div>
+        </div>
+        <div id="dz-file" class="dz-file" hidden>
+          <svg class="file-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M9 18V5l10-2v13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="6.5" cy="18" r="2.6" fill="currentColor"/><circle cx="16.5" cy="16" r="2.6" fill="currentColor"/>
+          </svg>
+          <div class="file-meta">
+            <div id="file-name" class="file-name"></div>
+            <div id="file-size" class="muted small"></div>
+          </div>
+          <button id="btn-change" class="ghost small" type="button">Change</button>
+        </div>
+      </div>
+
+      <button id="btn-process" class="primary big" type="button" disabled>Process</button>
+
+      <div class="chips">
+        <span>✓ Never played aloud</span>
+        <span>✓ 100% on this device</span>
+        <span>✓ MP4 → MP3 automatic</span>
+        <span>✓ Outputs wiped on close</span>
+      </div>
+    </div>
+
+    <div id="recent-wrap" class="recent" hidden>
+      <h3>Recent results</h3>
+      <ul id="recent-list"></ul>
+    </div>
+  </section>
+
+  <!-- ============================= PROGRESS ============================= -->
+  <section id="panel-progress" class="panel" hidden>
+    <div class="card status-card">
+      <div class="spinner" aria-hidden="true"></div>
+      <h2 id="progress-stage">Working…</h2>
+      <div id="progressbar" class="progressbar" hidden><div id="progress-fill"></div></div>
+      <p id="progress-sub" class="muted"></p>
+      <p class="muted small">Your file stays on this device. Nothing is played aloud.</p>
+    </div>
+  </section>
+
+  <!-- ============================= FINISHED ============================= -->
+  <section id="panel-finished" class="panel" hidden>
+    <div class="card status-card finished-card">
+      <div class="check-badge" aria-hidden="true">✓</div>
+      <h2 class="finished-title">Results Finished</h2>
+      <p id="finished-summary" class="finished-summary"></p>
+      <div class="row center">
+        <button id="btn-view" class="primary big" type="button">View results →</button>
+        <button id="btn-again1" class="ghost" type="button">Analyze another file</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================== RESULT ============================== -->
+  <section id="panel-result" class="panel wide" hidden>
+    <div class="result-bar">
+      <div class="result-heading">
+        <h2 id="result-title">Results</h2>
+        <p id="result-meta" class="muted small"></p>
+        <p id="result-saved" class="muted small"></p>
+        <p id="result-note" class="muted small">Temporary outputs — deleted automatically when you close this tab or stop the server. Use Download to keep a copy.</p>
+      </div>
+      <div class="row wrap">
+        <a id="link-open" class="ghost" target="_blank" rel="noopener">Open PNG ↗</a>
+        <a id="link-png" class="ghost" download>Download PNG</a>
+        <a id="link-mp3" class="ghost" download>Download MP3</a>
+        <button id="btn-again2" class="primary small" type="button">Analyze another file</button>
+      </div>
+    </div>
+    <div class="report-frame">
+      <a id="img-link" target="_blank" rel="noopener" title="Open full-size PNG in a new tab">
+        <img id="report-img" alt="Resonance Lab pitch analysis report" width="1600" height="1000">
+      </a>
+    </div>
+  </section>
+
+  <!-- =============================== ERROR ============================== -->
+  <section id="panel-error" class="panel" hidden>
+    <div class="card status-card error-card">
+      <div class="err-badge" aria-hidden="true">✕</div>
+      <h2>Couldn't process that file</h2>
+      <p id="error-msg" class="error-msg"></p>
+      <button id="btn-again3" class="primary" type="button">Try another file</button>
+    </div>
+  </section>
+
+</main>
+
+<footer>Runs locally on this device · nothing is played aloud · temporary outputs are deleted when you close</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>
