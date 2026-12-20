@@ -248,11 +248,7 @@ class ResonanceLabWindow(Gtk.Window):
         self._build_ui()
         self._apply_theme(self.theme, persist=False)
 
-        # LAN is a saved setting: re-open it (and show its address popup) at startup.
-        if settings.get("remote_access"):
-            self._sync_lan_button(True)
-            if not self._enable_lan(persist=False):
-                self._sync_lan_button(False)
+        # LAN access always starts OFF; it is only switched on for this session.
 
         # Drag & drop anywhere on the window
         self.drag_dest_set(
@@ -267,7 +263,7 @@ class ResonanceLabWindow(Gtk.Window):
     def _on_destroy(self, _widget) -> None:
         """Closing the app stops LAN access and wipes every output it generated."""
         try:
-            self._disable_lan(persist=False, announce=False)
+            self._disable_lan(announce=False)
         finally:
             try:
                 self.session.purge()
@@ -556,10 +552,10 @@ class ResonanceLabWindow(Gtk.Window):
         if self._syncing_lan:
             return
         if btn.get_active():
-            if not self._enable_lan(persist=True):
+            if not self._enable_lan():
                 self._sync_lan_button(False)
         else:
-            self._disable_lan(persist=True, announce=True)
+            self._disable_lan(announce=True)
 
     def _sync_lan_button(self, on: bool) -> None:
         self._syncing_lan = True
@@ -569,7 +565,7 @@ class ResonanceLabWindow(Gtk.Window):
         finally:
             self._syncing_lan = False
 
-    def _enable_lan(self, persist: bool) -> bool:
+    def _enable_lan(self) -> bool:
         if self._web_server is not None:
             self._sync_lan_button(True)
             self._show_lan_popup()
@@ -591,18 +587,14 @@ class ResonanceLabWindow(Gtk.Window):
         thread.start()
         self._sync_lan_button(True)
         self.btn_addresses.show()
-        if persist:
-            self.settings["remote_access"] = True
-            save_settings(self.settings)
         self._show_lan_popup()
-        if persist:
-            self._set_status(
-                _esc("LAN is on — open an address from the popup on your phone or another device."),
-                "ok",
-            )
+        self._set_status(
+            _esc("LAN is on — open an address from the popup on your phone or another device."),
+            "ok",
+        )
         return True
 
-    def _disable_lan(self, persist: bool, announce: bool) -> None:
+    def _disable_lan(self, announce: bool) -> None:
         server, thread = self._web_server, self._web_thread
         self._web_server = None
         self._web_thread = None
@@ -616,9 +608,6 @@ class ResonanceLabWindow(Gtk.Window):
         self._sync_lan_button(False)
         self.btn_addresses.hide()
         self.lan_backdrop.hide()
-        if persist:
-            self.settings["remote_access"] = False
-            save_settings(self.settings)
         if announce:
             note = f" ({removed} temporary web output file(s) deleted)" if removed else ""
             self._set_status(_esc(f"LAN is off — the web server stopped{note}."), "ok")

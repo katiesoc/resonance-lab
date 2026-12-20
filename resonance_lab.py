@@ -60,10 +60,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="initial report theme (default: saved preference)")
     remote = web.add_mutually_exclusive_group()
     remote.add_argument("--remote", dest="remote_access", action="store_true", default=None,
-                        help="allow access from your phone or other devices (LAN / Tailscale); "
-                             "overrides the saved LAN setting")
+                        help="allow access from your phone or other devices (LAN / Tailscale) "
+                             "for this run; LAN is off by default")
     remote.add_argument("--local", dest="remote_access", action="store_false", default=None,
-                        help="listen on 127.0.0.1 only, even if LAN is saved on")
+                        help="listen on 127.0.0.1 only (the default)")
     return parser
 
 

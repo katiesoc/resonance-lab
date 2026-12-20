@@ -37,8 +37,9 @@ playback code in the app at all, nothing leaves your machine, and the temporary 
   - **Desktop app** (GTK 3): drop a file, get the report — one click to save a permanent copy
   - **Web interface** (browser on `127.0.0.1` by default): pick a file or **speak into the microphone** →
     **Process** → **Results Finished** → **View results**
-- **LAN access (optional, off by default)** — flip **LAN: OFF** to **LAN: ON** in the desktop app and an
-  in-app popup shows the addresses your phone or another device can open: your LAN IP (`192.168.x.x`),
+- **LAN access (optional, off by default — and off every time the app starts)** — flip **LAN: OFF** to
+  **LAN: ON** in the desktop app and an in-app popup shows the addresses your phone or another device can
+  open: your LAN IP (`192.168.x.x`),
   Tailscale (`100.x.x.x`), or any other interface. Close the popup with its **✕** button (LAN stays on);
   **Addresses…** brings it back. The same port also speaks HTTPS with a self-signed certificate
   so the browser on the other device allows **microphone recording** (browsers only grant the mic on
@@ -87,10 +88,11 @@ You can also run it straight from the checkout without installing: `./run.sh` (d
 4. **LAN: OFF / LAN: ON** starts (or stops) the built-in web server on all interfaces. Switching it on
    opens an in-app popup (not a separate window) listing the exact addresses to open on another device —
    e.g. `https://192.168.0.8:8765/` for your LAN and `https://100.x.x.x:8765/` for Tailscale — each with
-   a **Copy** button. Close the popup with its **✕** button (or Esc); LAN stays on and **Addresses…** in
-   the header reopens it. The choice is remembered and restored next launch. On the other device, accept
-   the browser's one-time self-signed certificate warning; the `https://` page can then use that device's
-   microphone. Closing the app (or switching LAN: OFF) stops the server and deletes its temporary outputs.
+   a **Copy** button (its background flashes green "Copied"). Close the popup with its **✕** button (or
+   Esc); LAN stays on and **Addresses…** in the header reopens it. LAN is never remembered: it starts
+   **LAN: OFF** every time the app opens. On the other device, accept the browser's one-time self-signed
+   certificate warning; the `https://` page can then use that device's microphone. Closing the app (or
+   switching LAN: OFF) stops the server and deletes its temporary outputs.
 5. Closing the window deletes the temporary PNG/MP3 it generated.
 
 ```bash
@@ -118,9 +120,9 @@ resonance-lab --theme light                # light theme for this session
 python3 resonance_lab.py web [--port 8765] [--no-browser] [--out DIR] [--theme dark|light] [--remote|--local]
 ```
 
-`--remote` serves on all interfaces and prints the LAN/Tailscale addresses (it also respects the saved
-**LAN: ON** setting by default); `--local` forces `127.0.0.1` only. With LAN access on the server stays
-up until Ctrl+C — closing one browser tab does not stop it.
+LAN access is off by default: without flags the server listens on `127.0.0.1` only. `--remote` serves
+on all interfaces and prints the LAN/Tailscale addresses for this run; `--local` makes the default
+explicit. With LAN access on the server stays up until Ctrl+C — closing one browser tab does not stop it.
 
 ### Command line
 

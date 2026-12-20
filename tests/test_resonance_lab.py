@@ -825,14 +825,23 @@ class RemoteAccessTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_settings_round_trip_remote_access(self):
-        settings.save_settings({**settings.default_settings(), "remote_access": True})
-        self.assertTrue(settings.load_settings()["remote_access"])
-        settings.save_settings({**settings.default_settings(), "remote_access": False})
-        self.assertFalse(settings.load_settings()["remote_access"])
-        (self.dir / "settings.json").write_text(json.dumps({"remote_access": "yes"}),
+    def test_lan_off_by_default_and_never_restored(self):
+        self.assertFalse(settings.default_settings().get("remote_access", False))
+        # an old or hand-edited settings file asking for LAN access is ignored
+        (self.dir / "settings.json").write_text(json.dumps({"remote_access": True}),
                                                 encoding="utf-8")
-        self.assertFalse(settings.load_settings()["remote_access"])
+        self.assertFalse(settings.load_settings().get("remote_access", False))
+        srv = web.make_server(0, output_dir=self.dir / "out", theme="dark")
+        try:
+            self.assertEqual(srv.server_address[0], "127.0.0.1")
+            self.assertFalse(srv.remote_access)
+        finally:
+            srv.server_close()
+        # saving preferences never writes LAN access back either
+        settings.save_settings({**settings.default_settings(), "theme": "light"})
+        saved = json.loads((self.dir / "settings.json").read_text(encoding="utf-8"))
+        self.assertNotIn("remote_access", saved)
+        settings.save_settings({**settings.default_settings(), "theme": "dark"})
 
     def test_web_cli_remote_flags(self):
         import resonance_lab

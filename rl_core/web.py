@@ -585,12 +585,12 @@ def make_server(port: int = DEFAULT_PORT, *, output_dir: str | Path | None = Non
                 remote_access: bool | None = None) -> ResonanceLabWebServer:
     """Create a bound server (tries the next 10 ports if ``port`` is taken).
 
-    ``remote_access=None`` follows the saved setting; otherwise True listens
-    on all interfaces (LAN / Tailscale) and False only on 127.0.0.1.
+    LAN access is OFF unless ``remote_access`` is explicitly True: the server
+    then listens on all interfaces (LAN / Tailscale), otherwise only on
+    127.0.0.1.  It is never restored from saved settings.
     """
     settings = load_settings()
-    if remote_access is None:
-        remote_access = bool(settings.get("remote_access", False))
+    remote_access = bool(remote_access)
     theme = theme if theme in ("dark", "light") else settings.get("theme", "dark")
     out_dir = Path(output_dir).expanduser() if output_dir else Path(
         settings.get("output_dir", str(DEFAULT_OUTPUT_DIR))).expanduser()
