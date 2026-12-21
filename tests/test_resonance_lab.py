@@ -55,6 +55,30 @@ def synth_voice(f0: float | np.ndarray, dur: float, sr: int = 16000,
     return x
 
 
+def synth_voice_with_octave_bursts(f0: float = 166.0, dur: float = 10.0,
+                                   every: float = 0.9, burst: float = 0.07,
+                                   sr: int = 16000, seed: int = 7) -> np.ndarray:
+    """Voice-like harmonics with brief sub-harmonic bursts (octave errors)."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(dur * sr)) / sr
+    f_curve = f0 + 3.0 * np.sin(2 * np.pi * 0.17 * t)
+    phase = 2 * np.pi * np.cumsum(f_curve) / sr
+    x = np.zeros_like(t)
+    for k in range(1, 16):
+        if k * f_curve.max() > sr / 2 - 500:
+            break
+        x += (1.0 / k ** 1.2) * np.sin(k * phase + 0.25 * k)
+    x *= 0.22
+    sub = np.zeros_like(t)
+    for start in np.arange(0.8, dur - 0.5, every):
+        a = (t >= start) & (t < start + burst)
+        w = np.clip((t - start) / 0.005, 0, 1) * np.clip((start + burst - t) / 0.005, 0, 1)
+        sub += a * w * np.sin(0.5 * phase)
+    x = x + 0.85 * 0.22 * sub
+    x += 0.008 * rng.standard_normal(t.size)
+    return x
+
+
 def write_wav(path: Path, x: np.ndarray, sr: int = 16000) -> Path:
     pcm = (np.clip(x, -1.0, 1.0) * 32767).astype("<i2")
     with wave.open(str(path), "wb") as w:
@@ -71,14 +95,109 @@ def write_wav(path: Path, x: np.ndarray, sr: int = 16000) -> Path:
 
 class PitchTests(unittest.TestCase):
     def test_steady_tones_across_range(self):
-        expected = {70.0: "Masculine", 110.0: "Masculine", 150.0: "Masculine",
-                    170.0: "Androgynous", 220.0: "Feminine", 300.0: "Feminine"}
+        expected = {80.0: "Masculine", 110.0: "Masculine", 150.0: "Masculine",
+                    170.0: "Androgynous", 220.0: "Feminine", 300.0: "Feminine",
+                    390.0: "Feminine"}
         for f, zone in expected.items():
             with self.subTest(f0=f):
                 r = pitch.analyze_pitch(synth_voice(f, 1.5, seed=int(f)))
                 self.assertAlmostEqual(r.median_f0, f, delta=max(0.5, f * 0.01))
                 self.assertEqual(r.zone_name, zone)
                 self.assertGreater(r.voiced_ratio, 0.85)
+
+    def test_search_range_is_75_to_400(self):
+        self.assertEqual((pitch.F0_MIN, pitch.F0_MAX), (75.0, 400.0))
+        x = pitch._prefilter(synth_voice(65.0, 1.0, seed=65), SR)
+        _t, raw, _a, _r = pitch.yin_track(x, SR)
+        finite = raw[~np.isnan(raw)]
+        if finite.size:
+            self.assertGreaterEqual(float(finite.min()), 75.0)
+            self.assertLessEqual(float(finite.max()), 400.0)
+        with self.assertRaises(pitch.PitchError):
+            pitch.analyze_pitch(synth_voice(65.0, 1.0, seed=65))
+
+    def test_clean_track_drops_octave_glitches_but_keeps_real_low_notes(self):
+        # 7-frame (70 ms) plunge to half the pitch is an octave error
+        f = np.full(100, 165.0)
+        f[45:52] = 82.5
+        clean = pitch.clean_track(f, np.full(100, 0.02))
+        self.assertFalse(np.any(clean[~np.isnan(clean)] < 140.0))
+        self.assertTrue(np.all(np.isnan(clean[45:52])))
+        self.assertGreater(np.sum(~np.isnan(clean)), 85)
+
+        # a genuine low note held for 200 ms surrounded by higher speech stays
+        f = np.concatenate([np.full(40, 165.0), np.full(20, 88.0), np.full(40, 165.0)])
+        clean = pitch.clean_track(f, np.zeros(f.size))
+        self.assertEqual(int(np.sum(clean[~np.isnan(clean)] < 120.0)), 20)
+        self.assertAlmostEqual(float(np.median(clean[40:60])), 88.0, places=3)
+
+        # 35% rule: 32% off is kept, 36% off is dropped
+        f = np.full(60, 170.0)
+        f[20] = 170.0 * 0.68
+        f[40] = 170.0 * 0.64
+        clean = pitch.clean_track(f, np.zeros(60))
+        self.assertFalse(np.isnan(clean[20]))
+        self.assertTrue(np.isnan(clean[40]))
+
+    def test_clean_track_drops_low_confidence_frames(self):
+        f = np.full(40, 170.0)
+        aper = np.full(40, 0.05)
+        aper[10:16] = pitch.CLEAN_MAX_APERIODICITY + 0.02
+        clean = pitch.clean_track(f, aper)
+        self.assertTrue(np.all(np.isnan(clean[10:16])))
+        self.assertTrue(np.all(~np.isnan(clean[:10])))
+        self.assertTrue(np.all(~np.isnan(clean[16:])))
+
+    def test_glitchy_track_statistics_use_cleaned_frames(self):
+        x = synth_voice_with_octave_bursts(f0=166.0, dur=10.0)
+        r = pitch.analyze_pitch(x)
+        # the raw tracker really does produce sub-harmonic readings ...
+        raw = r.raw_f0[~np.isnan(r.raw_f0)]
+        self.assertGreater(int(np.sum(raw < 130.0)), 20)
+        # ... but none of them reach the cleaned track or the statistics
+        self.assertGreater(float(r.min_f0), 150.0)
+        self.assertAlmostEqual(r.median_f0, 166.0, delta=2.0)
+        self.assertGreater(r.p10, 150.0)
+        self.assertAlmostEqual(r.mean_f0, 166.0, delta=2.0)
+        self.assertEqual(r.zone_shares[0], 0.0)
+        self.assertLess(r.voiced_seconds, 10.0)
+        self.assertAlmostEqual(r.voiced_seconds, float(np.sum(~np.isnan(r.f0))) * 0.01, places=6)
+
+    def test_low_real_voice_above_75_is_kept(self):
+        r = pitch.analyze_pitch(synth_voice(82.0, 2.0, seed=82))
+        self.assertAlmostEqual(r.median_f0, 82.0, delta=1.0)
+        self.assertGreaterEqual(r.min_f0, 75.0)
+        self.assertEqual(r.zone_name, "Masculine")
+
+    def test_short_sample_and_low_voiced_share_warnings(self):
+        short = pitch.analyze_pitch(synth_voice(200.0, 2.0, seed=12))
+        self.assertEqual(short.warnings, (pitch.SHORT_SAMPLE_NOTE,))
+        self.assertIn("short sample: results may vary. try a clip with 20+ seconds of speaking.",
+                      short.warnings)
+
+        mostly_empty = pitch.analyze_pitch(np.concatenate([
+            np.zeros(int(6.0 * SR)), synth_voice(170.0, 1.2, seed=13), np.zeros(int(1.0 * SR)),
+        ]))
+        self.assertEqual(mostly_empty.warnings,
+                         (pitch.SHORT_SAMPLE_NOTE, pitch.LOW_VOICED_SHARE_NOTE))
+        self.assertIn("most of this clip had no detectable voice.", mostly_empty.warnings[1])
+
+        long_enough = pitch.analyze_pitch(synth_voice(180.0, 22.0, seed=14))
+        self.assertEqual(long_enough.warnings, ())
+
+    def test_very_short_clip_does_not_crash(self):
+        r = pitch.analyze_pitch(synth_voice(210.0, 0.8, seed=15))
+        self.assertAlmostEqual(r.median_f0, 210.0, delta=3.0)
+        self.assertLess(r.voiced_seconds, 5.0)
+        self.assertEqual(r.warnings, (pitch.SHORT_SAMPLE_NOTE,))
+        with self.assertRaises(pitch.PitchError):
+            pitch.analyze_pitch(np.zeros(int(0.5 * SR)))
+
+    def test_noise_only_clip_raises_clear_error(self):
+        rng = np.random.default_rng(16)
+        with self.assertRaises(pitch.PitchError) as ctx:
+            pitch.analyze_pitch(0.05 * rng.standard_normal(int(1.5 * SR)))
+        self.assertIn("No voiced speech", str(ctx.exception))
 
     def test_vibrato_track_follows_contour(self):
         sr = SR
@@ -282,6 +401,47 @@ class RenderTests(unittest.TestCase):
         render.render_report_png(out, long, filename="long_recording.wav", theme="dark")
         self.assertTrue(out.exists())
 
+    def test_warning_notes_and_raw_overlay_render(self):
+        x = np.concatenate([np.zeros(int(6.0 * SR)), synth_voice(170.0, 1.2, seed=23),
+                            np.zeros(int(1.0 * SR))])
+        warned = pitch.analyze_pitch(x)
+        self.assertEqual(len(warned.warnings), 2)
+        clean_png = self.dir / "warned_clean.png"
+        raw_png = self.dir / "warned_raw.png"
+        render.render_report_png(clean_png, warned, filename="short.wav", theme="dark")
+        render.render_report_png(raw_png, warned, filename="short.wav", theme="dark", show_raw=True)
+        self.assertEqual(clean_png.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(raw_png.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        # the raw overlay changes the image (grey trace + footer note)
+        self.assertNotEqual(clean_png.read_bytes(), raw_png.read_bytes())
+        # the raw bytes renderer used by the web page works in both themes
+        for theme in ("dark", "light"):
+            data = render.report_png_bytes(warned, filename="short.wav", theme=theme, show_raw=True)
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        # the default export carries no grey raw overlay
+        plain = pitch.analyze_pitch(synth_voice(190.0, 2.0, seed=24))
+        plain_png = self.dir / "plain_plain.png"
+        plain_raw = self.dir / "plain_raw.png"
+        render.render_report_png(plain_png, plain, filename="plain.wav")
+        render.render_report_png(plain_raw, plain, filename="plain.wav", show_raw=True)
+        self.assertNotEqual(plain_png.read_bytes(), plain_raw.read_bytes())
+
+    def test_long_track_raw_overlay_renders(self):
+        long = pitch.analyze_pitch(synth_voice(200.0, 45.0, seed=25))
+        out = self.dir / "long_raw.png"
+        render.render_report_png(out, long, filename="long.wav", show_raw=True)
+        self.assertEqual(out.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_decimation_keeps_gaps_open(self):
+        times = np.arange(100) * 0.01
+        f0 = np.full(100, 180.0)
+        f0[42:48] = np.nan
+        t2, f2 = render._decimate(times, f0, max_points=20)
+        self.assertTrue(np.any(np.isnan(f2)))
+        # every thinned point that is drawn came only from voiced frames
+        self.assertTrue(np.all((f2[~np.isnan(f2)] > 179.0) & (f2[~np.isnan(f2)] < 181.0)))
+        self.assertLess(int(np.sum(~np.isnan(f2))), int(np.sum(~np.isnan(f0))))
+
     def test_icon(self):
         icon = render.make_icon(self.dir / "icon.png", 128)
         self.assertEqual(icon.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
@@ -411,6 +571,7 @@ class PipelineCliTests(unittest.TestCase):
         self.assertTrue(Path(data["png"]).exists())
         self.assertTrue(Path(data["mp3"]).exists())
         self.assertAlmostEqual(sum(data["zone_shares"].values()), 1.0, places=3)
+        self.assertEqual(data["warnings"], [pitch.SHORT_SAMPLE_NOTE])
 
     def test_cli_missing_file(self):
         proc = subprocess.run(
@@ -517,6 +678,12 @@ class WebTests(unittest.TestCase):
         self.assertIn(b"Resonance Lab", body)
         self.assertIn(b"btn-mic", body)                       # microphone recording option
         self.assertIn(b"Speak into the microphone", body)
+        self.assertIn(b'toggle-raw', body)                    # raw-track switch
+        self.assertIn(b"Show raw track", body)
+        self.assertIn(b'id="result-warnings"', body)
+        # no external resources: everything is served locally
+        self.assertNotIn(b"http://", body)
+        self.assertNotIn(b"https://", body)
         for path, ctype in (("/style.css", "text/css"), ("/app.js", "text/javascript"),
                             ("/icon.png", "image/png")):
             status, headers, body = self._req("GET", path)
@@ -567,19 +734,33 @@ class WebTests(unittest.TestCase):
         self.assertTrue(r["mp3_url"].endswith("/audio.mp3"))
         self.assertEqual(r["png_name"], "my voice_pitch.png")
         self.assertEqual(r["mp3_name"], "my voice.mp3")
+        # 3-second clip -> short-sample note is passed to the page
+        self.assertEqual(r["warnings"], [pitch.SHORT_SAMPLE_NOTE])
         # files really exist in the output folder
         self.assertTrue((self.out_dir / "my voice_pitch.png").exists())
         self.assertTrue((self.out_dir / "my voice.mp3").exists())
 
-        # report image
+        # report image (cleaned export)
         status, headers, png = self._req("GET", r["png_url"])
         self.assertEqual(status, 200)
         self.assertEqual(headers["Content-Type"], "image/png")
         self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(png, (self.out_dir / "my voice_pitch.png").read_bytes())
         png_path = self.dir / "downloaded.png"
         png_path.write_bytes(png)
         surface = cairo.ImageSurface.create_from_png(str(png_path))
         self.assertEqual((surface.get_width(), surface.get_height()), (1600, 1000))
+
+        # raw-track view: rendered on demand, different from the clean PNG,
+        # and leaves the on-disk export (and output folder) untouched
+        files_before = sorted(p.name for p in self.out_dir.iterdir())
+        status, headers, raw_png = self._req("GET", r["png_url"] + "?raw=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "image/png")
+        self.assertEqual(raw_png[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertNotEqual(raw_png, png)
+        self.assertEqual((self.out_dir / "my voice_pitch.png").read_bytes(), png)
+        self.assertEqual(sorted(p.name for p in self.out_dir.iterdir()), files_before)
 
         # converted mp3 download
         status, headers, mp3 = self._req("GET", r["mp3_url"])
@@ -616,6 +797,14 @@ class WebTests(unittest.TestCase):
         job = self._wait(job_id)
         self.assertEqual(job["state"], "error")
         self.assertIn("Could not read this file", job["error"])
+
+    def test_silence_upload_reports_clear_error_without_crashing(self):
+        silent = self.dir / "silent_clip.wav"
+        write_wav(silent, np.zeros(int(1.2 * SR)))
+        job_id = self._upload("silent_clip.wav", silent.read_bytes())
+        job = self._wait(job_id)
+        self.assertEqual(job["state"], "error")
+        self.assertIn("No voiced speech was detected", job["error"])
 
     def test_outputs_are_tracked_for_privacy_wipe(self):
         job_id = self._upload("wipe_check.wav", self.wav_bytes)

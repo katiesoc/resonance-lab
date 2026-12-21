@@ -9,7 +9,7 @@ a secure context, i.e. localhost or HTTPS).
 
     POST /api/process?name=<file>&theme=dark|light   raw file bytes as body
     GET  /api/job/<id>                               job status + result stats
-    GET  /api/job/<id>/report.png                    rendered report
+    GET  /api/job/<id>/report.png[?raw=1]            rendered report (raw adds grey overlay)
     GET  /api/job/<id>/audio.mp3                     converted MP3 (download)
     GET  /api/jobs                                   recent jobs
     GET  /api/settings                               {"theme": ..., "session_token": ...}
@@ -367,6 +367,7 @@ class Handler(BaseHTTPRequestHandler):
                     "duration_s": round(r.duration, 2),
                     "voiced_seconds": round(r.voiced_seconds, 2),
                     "voiced_ratio": round(r.voiced_ratio, 4),
+                    "warnings": list(r.warnings),
                     "theme": rep.theme,
                     "converted_to_mp3": rep.converted_to_mp3,
                     "source_was_mp3": rep.source_was_mp3,
@@ -443,6 +444,18 @@ class Handler(BaseHTTPRequestHandler):
             if state != "done" or rep is None:
                 return self._json(404, {"error": "Result is not ready."})
             if asset == "report.png":
+                raw_view = parse_qs(urlparse(self.path).query).get("raw", ["0"])[0].lower()
+                if raw_view in ("1", "true", "yes", "on"):
+                    # Rendered in memory only: the on-disk export stays the
+                    # cleaned report, and the raw view leaves no extra file.
+                    try:
+                        body = render.report_png_bytes(
+                            rep.result, filename=job.filename, theme=rep.theme,
+                            generated_at=rep.generated_at, show_raw=True,
+                        )
+                    except Exception:
+                        return self._json(500, {"error": "Could not render the raw view."})
+                    return self._send(200, body, "image/png")
                 target = rep.png_path
                 if target is None or not Path(target).exists():
                     return self._json(404, {"error": "Report image is no longer available."})

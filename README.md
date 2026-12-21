@@ -112,7 +112,9 @@ resonance-lab --theme light                # light theme for this session
    or the `https://` address shown by **LAN: ON** on a phone/other device.
 2. Press **Process** — live stages: *Uploading… → Reading file… → Analysing pitch… → Converting to MP3… → Rendering graph…*
 3. **Results Finished** appears; click **View results →** for the PNG report with **Open PNG**,
-   **Download PNG**, **Download MP3** and **Analyze another file**.
+   **Download PNG**, **Download MP3**, **Analyze another file** and a **Show raw track** switch that
+   overlays the uncleaned frames in faint grey. Short clips and mostly-unvoiced clips show a small
+   warning note under the stats and on the PNG.
 4. **Close the tab** and the local server shuts itself down and wipes the temporary outputs. A reload
    keeps it alive; Ctrl+C in the terminal does the same cleanup.
 
@@ -141,7 +143,7 @@ machine-readable results; exit code 2 means the file could not be analysed.
 | **Voice range** | Which pitch zone the median lands in. |
 | **Typical spread** | 10th–90th percentile of voiced pitch. |
 | **Voiced time** | How much of the recording actually contained voiced speech. |
-| **Pitch over time** | Pitch contour at 10 ms resolution, coloured by pitch zone, with the median as a dashed line. |
+| **Pitch over time** | Cleaned pitch contour at 10 ms resolution, coloured by pitch zone, with the median as a dashed line; gaps mark dropped frames (the web page's **Show raw track** switch adds the uncleaned track in faint grey). |
 | **Pitch distribution** | Histogram of voiced frames in 10 Hz bins. |
 | **Where your voice sits** | Percentage of voiced time spent in each pitch zone. |
 
@@ -162,9 +164,26 @@ The ranges follow the colour coding commonly attributed to the Voice Tools app a
 
 ## How it works
 
+### How the cleanup works
+
+Raw pitch tracking can briefly lock onto half or double the real pitch, which is why the graph used to
+show short vertical plunges. To clean the track, Resonance Lab searches only 75–400 Hz, drops frames
+whose YIN aperiodicity is above 0.20 (less than 80% voicing confidence), and drops any voiced frame that
+is more than 35% away from the median of its voiced neighbours within ±10 frames (100 ms each side) or
+within 8% of half or double that median; this octave check runs for up to 4 passes, voiced islands
+shorter than 3 frames are discarded, and a 5-frame median filter then smooths the remaining voiced
+frames. Dropped frames stay as gaps and are never joined by a line, and the median, mean, min, max,
+10th–90th percentile spread, histogram, range percentages and voiced time are all computed from the
+cleaned frames. The zone ranges themselves are unchanged: masculine 80–160 Hz, androgynous 160–180 Hz
+and feminine 180–310 Hz. The report shows a note when voiced time is under 5 seconds or under 30% of the
+clip, and the web page's **Show raw track** switch overlays the uncleaned frames in faint grey (the
+exported PNG uses the cleaned track and carries a small "glitches removed" footer note), with every
+threshold kept as a named constant at the top of `rl_core/pitch.py`.
+
 - **Pitch tracking** — YIN (de Cheveigné & Kawahara, 2002) in pure numpy: 16 kHz mono, 40 ms integration
-  window, 10 ms hop, 60–500 Hz search, CMNDF threshold 0.15, noise/silence gating, median filtering and
-  octave-error rejection. Steady tones from 70–420 Hz are tracked to within ~0.3 Hz.
+  window, 10 ms hop, 75–400 Hz search, CMNDF threshold 0.15, noise/silence gating, confidence and
+  octave-error rejection, and a 5-frame median filter. Steady tones from 80–390 Hz are tracked to
+  within ~0.3 Hz.
 - **Decoding & conversion** — `ffmpeg` pipes raw mono samples for analysis (no temp files) and converts
   non-MP3 inputs to 192 kbps MP3 with the video track stripped.
 - **Rendering** — the report is drawn with cairo on a 1600×1000 canvas and written as PNG; the on-screen

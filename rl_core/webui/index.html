@@ -149,10 +149,16 @@
       <div class="result-heading">
         <h2 id="result-title">Results</h2>
         <p id="result-meta" class="muted small"></p>
+        <div id="result-warnings" class="result-warnings" role="note" hidden></div>
         <p id="result-saved" class="muted small"></p>
         <p id="result-note" class="muted small">Temporary outputs — deleted automatically when you close this tab or stop the server. Use Download to keep a copy.</p>
       </div>
       <div class="row wrap">
+        <label class="raw-toggle" title="Overlay the uncleaned pitch track in faint grey">
+          <input id="toggle-raw" type="checkbox" role="switch">
+          <span class="raw-swatch" aria-hidden="true"></span>
+          <span>Show raw track</span>
+        </label>
         <a id="link-open" class="ghost" target="_blank" rel="noopener">Open PNG ↗</a>
         <a id="link-png" class="ghost" download>Download PNG</a>
         <a id="link-mp3" class="ghost" download>Download MP3</a>

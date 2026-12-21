@@ -120,6 +120,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             "zone_shares": {ZONES[i][0].lower(): round(r.zone_shares[i], 4) for i in range(3)},
             "voiced_seconds": round(r.voiced_seconds, 2),
             "voiced_ratio": round(r.voiced_ratio, 4),
+            "warnings": list(r.warnings),
             "theme": report.theme,
             "png": str(report.png_path) if report.png_path else None,
             "mp3": str(report.mp3_path) if report.mp3_path else None,
@@ -136,6 +137,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     print(f"  Min / max        {r.min_f0:.1f} / {r.max_f0:.1f} Hz")
     print("  Time in range    " + "  ·  ".join(
         f"{ZONES[i][0]} {r.zone_shares[i] * 100:.0f}%" for i in range(3)))
+    for note in r.warnings:
+        print(f"  Note             {note}")
     if report.png_path:
         print(f"  PNG report       {report.png_path}")
     if report.converted_to_mp3 and report.mp3_path:

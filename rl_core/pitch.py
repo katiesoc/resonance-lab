@@ -2,8 +2,8 @@
 
 Pure numpy, fully on-device.  The algorithm follows de Cheveigné & Kawahara
 (2002): difference function -> cumulative mean normalised difference ->
-first dip below threshold -> parabolic interpolation.  A short, conservative
-post-filter removes octave errors and isolated blips.
+first dip below threshold -> parabolic interpolation.  A conservative
+post-filter removes low-confidence frames, octave errors and isolated blips.
 """
 from __future__ import annotations
 
@@ -15,12 +15,49 @@ import numpy as np
 SR = 16000            # analysis sample rate (Hz)
 HOP = 160             # frame hop  -> 10 ms
 WIN = 640             # YIN integration window -> 40 ms
-F0_MIN = 60.0         # lowest pitch searched (Hz)
-F0_MAX = 500.0        # highest pitch searched (Hz)
 YIN_THRESHOLD = 0.15  # first dip below this counts as a candidate
 VOICED_MAX_APERIODICITY = 0.25  # dips above this are treated as unvoiced
 RMS_GATE = 0.0025     # frames quieter than this (~ -52 dBFS) are unvoiced
-MIN_VOICED_RUN = 3    # voiced islands shorter than 3 frames (30 ms) are dropped
+
+# ---- pitch search range ---------------------------------------------------
+# Restrict the search to 75-400 Hz.  Below 75 Hz there is almost no speaking
+# voice, only rumble and tracker sub-harmonics that showed up as plunges on
+# the graph; above 400 Hz is outside the range this tool reports on.
+F0_MIN = 75.0         # lowest pitch searched (Hz)
+F0_MAX = 400.0        # highest pitch searched (Hz)
+
+# ---- track-cleaning thresholds -------------------------------------------
+# Raw YIN tracks can lock onto a sub-harmonic (about half the real pitch) or
+# an octave up for a few frames, and noisy frames can get low-confidence
+# readings.  Those frames are not the voice, yet they drag down the "typical
+# spread" and masculine share, so every statistic is computed only after
+# these cleaning steps.  The raw track is kept so the web page can show it.
+CLEAN_MAX_APERIODICITY = 0.20   # drop frames below 80% voicing confidence
+                                # (YIN aperiodicity above 0.20: noisy/ambiguous)
+CLEAN_MAX_RELATIVE_JUMP = 0.35  # drop a frame more than 35% away from the
+                                # median of its nearby voiced neighbours
+CLEAN_OCTAVE_TOLERANCE = 0.08   # also drop frames within 8% of half or double
+                                # that surrounding median (explicit octave test)
+CLEAN_NEIGHBOUR_FRAMES = 10     # neighbours = up to +/-10 frames (100 ms each side):
+                                # outvotes glitches up to ~100 ms, while a real
+                                # low note held longer becomes the local majority
+CLEAN_PASSES = 4                # repeat outlier removal so longer glitch runs
+                                # are peeled back from their edges
+MEDIAN_FILTER_FRAMES = 5        # 5-frame (50 ms) median filter after cleaning;
+                                # smooths single-frame wobble without inventing data
+MIN_VOICED_RUN = 3              # voiced islands shorter than 3 frames (30 ms)
+                                # are dropped as blips
+
+# ---- short-sample warning thresholds -------------------------------------
+SHORT_SAMPLE_VOICED_SECONDS = 5.0   # under 5 s of voiced speech is a small sample
+LOW_VOICED_SHARE = 0.30             # under 30% of the clip containing voice
+SHORT_SAMPLE_NOTE = (
+    "short sample: results may vary. try a clip with 20+ seconds of speaking."
+)
+LOW_VOICED_SHARE_NOTE = (
+    "most of this clip had no detectable voice. background noise, music or "
+    "compressed audio can cause this."
+)
 
 # Pitch zones loosely following the colouring used by the Voice Tools app.
 # (name, low Hz, high Hz) -- used for the coloured graph bands.
@@ -68,6 +105,7 @@ class PitchResult:
     voiced_seconds: float
     voiced_ratio: float
     zone_shares: tuple[float, float, float]  # share of voiced time per zone
+    raw_f0: np.ndarray | None = None         # uncleaned YIN track (for raw view)
 
     @property
     def voiced_mask(self) -> np.ndarray:
@@ -85,6 +123,16 @@ class PitchResult:
     @property
     def zone_name(self) -> str:
         return ZONES[self.zone][0]
+
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        """Short-sample / mostly-unvoiced notes for the report (may be empty)."""
+        notes: list[str] = []
+        if self.voiced_seconds < SHORT_SAMPLE_VOICED_SECONDS:
+            notes.append(SHORT_SAMPLE_NOTE)
+        if self.voiced_ratio < LOW_VOICED_SHARE:
+            notes.append(LOW_VOICED_SHARE_NOTE)
+        return tuple(notes)
 
 
 # --------------------------------------------------------------------------- #
@@ -216,8 +264,12 @@ def yin_track(
 #  Post-processing
 # --------------------------------------------------------------------------- #
 
-def _median_voiced(f0: np.ndarray, half: int = 2) -> np.ndarray:
-    """NaN-aware median filter over a small window (voiced frames only)."""
+def _median_voiced(f0: np.ndarray, half: int = MEDIAN_FILTER_FRAMES // 2) -> np.ndarray:
+    """NaN-aware median filter over a small window (voiced frames only).
+
+    Gaps (NaN frames) are preserved: the filter never fills a dropped frame or
+    bridges across one.
+    """
     n = f0.size
     out = np.full(n, np.nan)
     for i in range(n):
@@ -228,6 +280,35 @@ def _median_voiced(f0: np.ndarray, half: int = 2) -> np.ndarray:
         w = w[~np.isnan(w)]
         out[i] = float(np.median(w)) if w.size >= 2 else float(v)
     return out
+
+
+def _surrounding_median(f0: np.ndarray, half: int = CLEAN_NEIGHBOUR_FRAMES) -> np.ndarray:
+    """Median of voiced neighbours within +/- ``half`` frames, excluding self."""
+    n = f0.size
+    out = np.full(n, np.nan)
+    for i in range(n):
+        if np.isnan(f0[i]):
+            continue
+        lo, hi = max(0, i - half), min(n, i + half + 1)
+        w = np.concatenate((f0[lo:i], f0[i + 1:hi]))
+        w = w[~np.isnan(w)]
+        if w.size >= 2:
+            out[i] = float(np.median(w))
+    return out
+
+
+def _octave_outliers(f0: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """Frames far from ``ref`` or close to half / double of it."""
+    voiced = ~np.isnan(f0) & ~np.isnan(ref) & (ref > 0)
+    bad = np.zeros(f0.size, dtype=bool)
+    v, r = f0[voiced], ref[voiced]
+    relative = np.abs(v - r) / r
+    near_half = np.abs(v - 0.5 * r) <= CLEAN_OCTAVE_TOLERANCE * (0.5 * r)
+    near_double = np.abs(v - 2.0 * r) <= CLEAN_OCTAVE_TOLERANCE * (2.0 * r)
+    bad[voiced] = (
+        (relative > CLEAN_MAX_RELATIVE_JUMP) | near_half | near_double
+    )
+    return bad
 
 
 def _drop_short_runs(f0: np.ndarray, min_len: int = MIN_VOICED_RUN) -> np.ndarray:
@@ -248,17 +329,34 @@ def _drop_short_runs(f0: np.ndarray, min_len: int = MIN_VOICED_RUN) -> np.ndarra
     return f0
 
 
-def clean_track(f0: np.ndarray) -> np.ndarray:
-    """Remove octave-error outliers and blips, then lightly smooth."""
-    f0 = f0.copy()
-    med = _median_voiced(f0, half=2)
-    voiced = ~np.isnan(f0)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        jump = np.abs(np.log2(f0 / med))
-    outlier = voiced & (jump > 0.5)      # more than half an octave off neighbours
-    f0[outlier] = np.nan
-    f0 = _drop_short_runs(f0)
-    return _median_voiced(f0, half=2)
+def clean_track(f0: np.ndarray, aperiodicity: np.ndarray | None = None) -> np.ndarray:
+    """Clean the raw YIN track before any statistic is computed.
+
+    1. keep only 75-400 Hz and frames confident enough (aperiodicity at most
+       ``CLEAN_MAX_APERIODICITY``);
+    2. drop frames that jump more than 35% from the surrounding voiced median
+       or sit close to half / double of it, repeated a few passes;
+    3. drop tiny voiced islands, then apply a short median filter.
+
+    NaN frames stay NaN so the graph leaves a gap instead of joining across
+    dropped data.
+    """
+    f0 = np.asarray(f0, dtype=np.float64).copy()
+    f0[(f0 < F0_MIN) | (f0 > F0_MAX)] = np.nan
+    if aperiodicity is not None:
+        aper = np.asarray(aperiodicity, dtype=np.float64)
+        if aper.shape == f0.shape:
+            f0[aper > CLEAN_MAX_APERIODICITY] = np.nan
+
+    for _ in range(CLEAN_PASSES):
+        ref = _surrounding_median(f0, CLEAN_NEIGHBOUR_FRAMES)
+        outliers = _octave_outliers(f0, ref)
+        if not outliers.any():
+            break
+        f0[outliers] = np.nan
+
+    f0 = _drop_short_runs(f0, MIN_VOICED_RUN)
+    return _median_voiced(f0, half=MEDIAN_FILTER_FRAMES // 2)
 
 
 # --------------------------------------------------------------------------- #
@@ -274,7 +372,7 @@ def analyze_pitch(x: np.ndarray, sr: int = SR) -> PitchResult:
     x = _prefilter(x, sr)
 
     times, raw_f0, aper, rms = yin_track(x, sr)
-    f0 = clean_track(raw_f0)
+    f0 = clean_track(raw_f0, aper)
     voiced = f0[~np.isnan(f0)]
     if voiced.size < 3:
         raise PitchError(
@@ -307,4 +405,5 @@ def analyze_pitch(x: np.ndarray, sr: int = SR) -> PitchResult:
         voiced_seconds=voiced_seconds,
         voiced_ratio=float(voiced_seconds / duration) if duration > 0 else 0.0,
         zone_shares=shares,  # type: ignore[arg-type]
+        raw_f0=raw_f0,
     )

@@ -5,6 +5,7 @@ exported .png file.  Two themes are available: "dark" (default) and "light".
 """
 from __future__ import annotations
 
+import io
 import math
 import os
 import shutil
@@ -222,7 +223,11 @@ def _nice_ceil(v: float) -> float:
 
 
 def _decimate(times: np.ndarray, f0: np.ndarray, max_points: int) -> tuple[np.ndarray, np.ndarray]:
-    """Reduce very long tracks to block medians for faster drawing."""
+    """Reduce very long tracks to block medians for faster drawing.
+
+    A block containing any unvoiced/dropped frame stays NaN, so thinning a
+    long recording never draws a line across a gap that was in the track.
+    """
     n = f0.size
     k = int(math.ceil(n / max_points))
     if k <= 1:
@@ -230,12 +235,10 @@ def _decimate(times: np.ndarray, f0: np.ndarray, max_points: int) -> tuple[np.nd
     nb = n // k
     t_out = times[: nb * k].reshape(nb, k).mean(axis=1)
     blocks = f0[: nb * k].reshape(nb, k)
+    voiced = ~np.isnan(blocks)
     f_out = np.full(nb, np.nan)
-    for i in range(nb):
-        v = blocks[i]
-        v = v[~np.isnan(v)]
-        if v.size:
-            f_out[i] = float(np.median(v))
+    complete = voiced.all(axis=1)
+    f_out[complete] = np.median(blocks[complete], axis=1)
     return t_out, f_out
 
 
@@ -392,6 +395,42 @@ def _draw_trace(
         i = j + 1
 
 
+def _draw_raw_trace(
+    ctx: cairo.Context,
+    times: np.ndarray,
+    raw_f0: np.ndarray,
+    tx,
+    ty,
+    pal: dict,
+) -> None:
+    """Uncleaned tracker frames as a faint grey line, with gaps left open."""
+    n = min(times.size, raw_f0.size)
+    ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+    ctx.set_line_join(cairo.LINE_JOIN_ROUND)
+    _set(ctx, pal["muted"], 0.55)
+    ctx.set_line_width(1.2)
+    i = 0
+    while i < n:
+        if np.isnan(raw_f0[i]):
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and not np.isnan(raw_f0[j + 1]):
+            j += 1
+        x0, y0 = tx(float(times[i])), ty(float(raw_f0[i]))
+        if j == i:
+            ctx.new_sub_path()
+            ctx.arc(x0, y0, 1.1, 0, TAU)
+            ctx.fill()
+        else:
+            ctx.new_path()
+            ctx.move_to(x0, y0)
+            for a in range(i + 1, j + 1):
+                ctx.line_to(tx(float(times[a])), ty(float(raw_f0[a])))
+            ctx.stroke()
+        i = j + 1
+
+
 def draw_report(
     ctx: cairo.Context,
     width: float,
@@ -401,6 +440,7 @@ def draw_report(
     filename: str = "recording",
     theme: str = "dark",
     generated_at: datetime | None = None,
+    show_raw: bool = False,
 ) -> None:
     """Draw the complete report into the rectangle (0, 0, width, height)."""
     pal = THEMES.get(theme, THEMES["dark"])
@@ -451,6 +491,17 @@ def draw_report(
         draw_text(ctx, x + pad, tile_y + 33, label, 12, pal["text2"], bold=True)
         draw_text(ctx, x + pad, tile_y + 82, value, 40, color, bold=True, max_width=tile_w - 2 * pad)
         draw_text(ctx, x + pad, tile_y + 110, sub, 12.5, pal["muted"], max_width=tile_w - 2 * pad)
+
+    # Small notes tucked into the gap directly under the stat cards, so the
+    # rest of the report layout does not move when a warning is present.
+    notes = result.warnings
+    if notes:
+        note_y = tile_y + tile_h + 11.5
+        note_w = (REPORT_W - 2 * M) * 0.5 - 12.0
+        draw_text(ctx, M, note_y, notes[0], 11.0, pal["text2"], max_width=note_w)
+        if len(notes) > 1:
+            draw_text(ctx, REPORT_W - M, note_y, notes[1], 11.0, pal["text2"],
+                      align="right", max_width=note_w)
 
     # ===================================================================== #
     #  Main pitch-over-time chart
@@ -539,6 +590,10 @@ def draw_report(
 
     def tx(t: float) -> float:
         return pl + min(max(t / dur, 0.0), 1.0) * pw
+
+    # The raw overlay is never decimated: glitches must stay visible.
+    if show_raw and result.raw_f0 is not None:
+        _draw_raw_trace(ctx, result.times, result.raw_f0, tx, ty, pal)
 
     _draw_trace(ctx, times, f0, tx, ty, pal)
 
@@ -707,6 +762,9 @@ def draw_report(
     #  Footer
     # ===================================================================== #
     draw_text(ctx, M, 978, "Analyzed on this device — nothing was played aloud or uploaded.", 12.5, pal["muted"])
+    draw_text(ctx, REPORT_W / 2.0, 978,
+              "glitches removed · raw track in grey" if show_raw else "glitches removed",
+              11.5, pal["muted"], align="center")
     draw_text(ctx, REPORT_W - M, 978,
               "Pitch is only one part of how a voice is perceived · self-monitoring tool, not a medical diagnosis",
               12.5, pal["muted"], align="right")
@@ -722,12 +780,33 @@ def draw_report_surface(
     generated_at: datetime | None = None,
     width: int = REPORT_W,
     height: int = REPORT_H,
+    show_raw: bool = False,
 ) -> cairo.ImageSurface:
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
     ctx = cairo.Context(surface)
-    draw_report(ctx, width, height, result, filename=filename, theme=theme, generated_at=generated_at)
+    draw_report(ctx, width, height, result, filename=filename, theme=theme,
+                generated_at=generated_at, show_raw=show_raw)
     surface.flush()
     return surface
+
+
+def report_png_bytes(
+    result: PitchResult,
+    *,
+    filename: str = "recording",
+    theme: str = "dark",
+    generated_at: datetime | None = None,
+    width: int = REPORT_W,
+    height: int = REPORT_H,
+    show_raw: bool = False,
+) -> bytes:
+    """Render the report in memory (used for the web page's raw-track view)."""
+    surface = draw_report_surface(result, filename=filename, theme=theme,
+                                  generated_at=generated_at, width=width,
+                                  height=height, show_raw=show_raw)
+    buf = io.BytesIO()
+    surface.write_to_png(buf)
+    return buf.getvalue()
 
 
 def render_report_png(
@@ -739,11 +818,13 @@ def render_report_png(
     generated_at: datetime | None = None,
     width: int = REPORT_W,
     height: int = REPORT_H,
+    show_raw: bool = False,
 ) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     surface = draw_report_surface(result, filename=filename, theme=theme,
-                                  generated_at=generated_at, width=width, height=height)
+                                  generated_at=generated_at, width=width, height=height,
+                                  show_raw=show_raw)
     tmp = path.with_name(path.name + ".tmp")
     surface.write_to_png(str(tmp))
     os.replace(tmp, path)

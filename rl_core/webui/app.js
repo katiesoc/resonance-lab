@@ -29,6 +29,7 @@
     currentJob: null,
     pollTimer: null,
     sessionToken: null,
+    showRaw: false,
   };
 
   async function getJSON(url) {
@@ -76,7 +77,7 @@
     if (state.currentJob && !$("panel-result").hidden) {
       try {
         const job = await getJSON(`/api/job/${state.currentJob}`);
-        if (job.state === "done" && job.result) showResult(job);
+        if (job.state === "done" && job.result) showResult(job, { keepRaw: true });
       } catch (e) { /* ignore */ }
     }
   }
@@ -340,11 +341,42 @@
     try { $("btn-view").focus({ preventScroll: true }); } catch (e) { /* ignore */ }
   }
 
-  function showResult(job) {
+  function reportImageUrl(job) {
+    const r = job.result;
+    if (!r || !r.png_url) return "";
+    const params = new URLSearchParams();
+    if (state.showRaw) params.set("raw", "1");
+    params.set("v", job.rev);
+    return `${r.png_url}?${params.toString()}`;
+  }
+
+  function paintReportImage(job) {
+    const r = job.result;
+    if (!r) return;
+    const v = `?v=${job.rev}`;
+    const png = reportImageUrl(job);
+    $("report-img").src = png;
+    $("img-link").href = png;
+    $("link-open").href = png;
+    $("link-png").href = png;
+    $("link-png").download = r.png_name || "report.png";
+    $("toggle-raw").checked = state.showRaw;
+    $("toggle-raw").closest(".raw-toggle").classList.toggle("on", state.showRaw);
+    if (r.mp3_url) {
+      $("link-mp3").hidden = false;
+      $("link-mp3").href = r.mp3_url + v;
+      $("link-mp3").download = r.mp3_name || "audio.mp3";
+    } else {
+      $("link-mp3").hidden = true;
+    }
+  }
+
+  function showResult(job, opts) {
     const r = job.result;
     if (!r) { showError("This result is no longer available."); return; }
     state.currentJob = job.id;
     state.lastJob = job;
+    if (!opts || !opts.keepRaw) state.showRaw = false;
 
     $("result-title").textContent = job.filename;
     $("result-meta").textContent = [
@@ -353,25 +385,21 @@
       `${fmtTime(r.voiced_seconds)} voiced of ${fmtTime(r.duration_s)}`,
     ].join("  ·  ");
 
+    const warnBox = $("result-warnings");
+    warnBox.innerHTML = "";
+    for (const note of (Array.isArray(r.warnings) ? r.warnings : [])) {
+      const p = document.createElement("p");
+      p.textContent = note;
+      warnBox.append(p);
+    }
+    warnBox.hidden = warnBox.childElementCount === 0;
+
     const saved = [];
     if (r.png_path) saved.push(`PNG (temporary) → ${r.png_path}`);
     if (r.mp3_path) saved.push(`${r.converted_to_mp3 ? "MP3 converted (temporary) →" : "MP3 (temporary) →"} ${r.mp3_path}`);
     $("result-saved").textContent = saved.join("   ·   ");
 
-    const v = `?v=${job.rev}`;
-    const png = r.png_url ? r.png_url + v : "";
-    $("report-img").src = png;
-    $("img-link").href = png;
-    $("link-open").href = png;
-    $("link-png").href = png;
-    $("link-png").download = r.png_name || "report.png";
-    if (r.mp3_url) {
-      $("link-mp3").hidden = false;
-      $("link-mp3").href = r.mp3_url + v;
-      $("link-mp3").download = r.mp3_name || "audio.mp3";
-    } else {
-      $("link-mp3").hidden = true;
-    }
+    paintReportImage(job);
     show("panel-result");
   }
 
@@ -483,6 +511,10 @@
       else startMic();
     });
     $("btn-process").addEventListener("click", beginUpload);
+    $("toggle-raw").addEventListener("change", (e) => {
+      state.showRaw = !!e.target.checked;
+      if (state.currentJob && state.lastJob && state.lastJob.result) paintReportImage(state.lastJob);
+    });
     $("btn-view").addEventListener("click", () => { if (state.lastJob) showResult(state.lastJob); });
     $("btn-again1").addEventListener("click", backToStart);
     $("btn-again2").addEventListener("click", backToStart);
