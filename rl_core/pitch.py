@@ -47,6 +47,14 @@ MEDIAN_FILTER_FRAMES = 5        # 5-frame (50 ms) median filter after cleaning;
                                 # smooths single-frame wobble without inventing data
 MIN_VOICED_RUN = 3              # voiced islands shorter than 3 frames (30 ms)
                                 # are dropped as blips
+# Final segment pass, after the frame-level cleaning and smoothing above.
+# Short voiced islands are usually tracker blips rather than speech.  A short
+# island that also sits far from the whole-track median is an octave-error
+# stretch; real low notes held for 300 ms or more are kept even when low.
+CLEAN_MIN_SEGMENT_MS = 60.0     # drop any voiced segment shorter than 60 ms
+CLEAN_SHORT_SEGMENT_MS = 300.0  # segments under 300 ms are compared with the
+                                # median of the whole cleaned track
+CLEAN_SHORT_SEGMENT_MAX_DEVIATION = 0.35  # ...and dropped if more than 35% away
 
 # ---- short-sample warning thresholds -------------------------------------
 SHORT_SAMPLE_VOICED_SECONDS = 5.0   # under 5 s of voiced speech is a small sample
@@ -133,6 +141,11 @@ class PitchResult:
         if self.voiced_ratio < LOW_VOICED_SHARE:
             notes.append(LOW_VOICED_SHARE_NOTE)
         return tuple(notes)
+
+    @property
+    def warning_text(self) -> str:
+        """The warning notes as one block of text, joined by a line break."""
+        return "\n".join(self.warnings)
 
 
 # --------------------------------------------------------------------------- #
@@ -311,21 +324,59 @@ def _octave_outliers(f0: np.ndarray, ref: np.ndarray) -> np.ndarray:
     return bad
 
 
-def _drop_short_runs(f0: np.ndarray, min_len: int = MIN_VOICED_RUN) -> np.ndarray:
-    """Blank out voiced islands shorter than ``min_len`` frames."""
-    n = f0.size
+def _voiced_segments(f0: np.ndarray) -> list[tuple[int, int]]:
+    """Return ``(start, stop)`` for each contiguous run of voiced frames."""
     voiced = ~np.isnan(f0)
+    segments: list[tuple[int, int]] = []
     i = 0
-    while i < n:
+    while i < f0.size:
         if not voiced[i]:
             i += 1
             continue
         j = i
-        while j < n and voiced[j]:
+        while j < f0.size and voiced[j]:
             j += 1
-        if j - i < min_len:
-            f0[i:j] = np.nan
+        segments.append((i, j))
         i = j
+    return segments
+
+
+def _drop_short_runs(f0: np.ndarray, min_len: int = MIN_VOICED_RUN) -> np.ndarray:
+    """Blank out voiced islands shorter than ``min_len`` frames."""
+    for start, stop in _voiced_segments(f0):
+        if stop - start < min_len:
+            f0[start:stop] = np.nan
+    return f0
+
+
+def _frames_for_ms(ms: float) -> int:
+    """Convert milliseconds to analysis frames (10 ms per frame)."""
+    return max(1, int(round(ms / 1000.0 * SR / HOP)))
+
+
+def _drop_short_segments(f0: np.ndarray, min_frames: int) -> np.ndarray:
+    """Blank out voiced segments shorter than ``min_frames``."""
+    for start, stop in _voiced_segments(f0):
+        if stop - start < min_frames:
+            f0[start:stop] = np.nan
+    return f0
+
+
+def _drop_short_outlier_segments(f0: np.ndarray, short_frames: int,
+                                 max_deviation: float) -> np.ndarray:
+    """Drop short segments whose median is far from the whole-track median."""
+    voiced = f0[~np.isnan(f0)]
+    if voiced.size == 0:
+        return f0
+    track_median = float(np.median(voiced))
+    if track_median <= 0:
+        return f0
+    for start, stop in _voiced_segments(f0):
+        if stop - start >= short_frames:
+            continue
+        seg_median = float(np.median(f0[start:stop]))
+        if abs(seg_median - track_median) / track_median > max_deviation:
+            f0[start:stop] = np.nan
     return f0
 
 
@@ -336,10 +387,12 @@ def clean_track(f0: np.ndarray, aperiodicity: np.ndarray | None = None) -> np.nd
        ``CLEAN_MAX_APERIODICITY``);
     2. drop frames that jump more than 35% from the surrounding voiced median
        or sit close to half / double of it, repeated a few passes;
-    3. drop tiny voiced islands, then apply a short median filter.
+    3. drop tiny voiced islands, then apply a short median filter;
+    4. drop voiced segments shorter than 60 ms, then any segment under 300 ms
+       whose median is more than 35% away from the whole cleaned-track median.
 
     NaN frames stay NaN so the graph leaves a gap instead of joining across
-    dropped data.
+    dropped data.  All statistics are computed from the returned track.
     """
     f0 = np.asarray(f0, dtype=np.float64).copy()
     f0[(f0 < F0_MIN) | (f0 > F0_MAX)] = np.nan
@@ -356,7 +409,13 @@ def clean_track(f0: np.ndarray, aperiodicity: np.ndarray | None = None) -> np.nd
         f0[outliers] = np.nan
 
     f0 = _drop_short_runs(f0, MIN_VOICED_RUN)
-    return _median_voiced(f0, half=MEDIAN_FILTER_FRAMES // 2)
+    f0 = _median_voiced(f0, half=MEDIAN_FILTER_FRAMES // 2)
+    f0 = _drop_short_segments(f0, _frames_for_ms(CLEAN_MIN_SEGMENT_MS))
+    return _drop_short_outlier_segments(
+        f0,
+        _frames_for_ms(CLEAN_SHORT_SEGMENT_MS),
+        CLEAN_SHORT_SEGMENT_MAX_DEVIATION,
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -386,13 +386,9 @@
     ].join("  ·  ");
 
     const warnBox = $("result-warnings");
-    warnBox.innerHTML = "";
-    for (const note of (Array.isArray(r.warnings) ? r.warnings : [])) {
-      const p = document.createElement("p");
-      p.textContent = note;
-      warnBox.append(p);
-    }
-    warnBox.hidden = warnBox.childElementCount === 0;
+    const warnText = Array.isArray(r.warnings) ? r.warnings.join("\n") : "";
+    warnBox.textContent = warnText;
+    warnBox.hidden = !warnText;
 
     const saved = [];
     if (r.png_path) saved.push(`PNG (temporary) → ${r.png_path}`);

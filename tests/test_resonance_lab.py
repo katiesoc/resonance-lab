@@ -79,6 +79,28 @@ def synth_voice_with_octave_bursts(f0: float = 166.0, dur: float = 10.0,
     return x
 
 
+def track_stats(f0: np.ndarray) -> dict:
+    """Summary numbers for a synthetic pitch track (NaN = unvoiced)."""
+    v = f0[~np.isnan(f0)]
+    z = np.where(v < pitch.ZONE_EDGES[0], 0, np.where(v < pitch.ZONE_EDGES[1], 1, 2))
+    return {
+        "frames": int(v.size),
+        "min": float(v.min()),
+        "p10": float(np.percentile(v, 10)),
+        "p90": float(np.percentile(v, 90)),
+        "masculine_pct": float(np.mean(z == 0) * 100.0),
+    }
+
+
+def contour_track(frames: int = 1500) -> np.ndarray:
+    """15 s smooth 170-260 Hz contour (10 ms frames) with three gaps."""
+    phase = np.linspace(0.0, 2.0 * np.pi, frames)
+    f0 = 215.0 - 45.0 * np.cos(phase)
+    for start, stop in ((300, 330), (700, 760), (1100, 1130)):
+        f0[start:stop] = np.nan
+    return f0
+
+
 def write_wav(path: Path, x: np.ndarray, sr: int = 16000) -> Path:
     pcm = (np.clip(x, -1.0, 1.0) * 32767).astype("<i2")
     with wave.open(str(path), "wb") as w:
@@ -125,11 +147,11 @@ class PitchTests(unittest.TestCase):
         self.assertTrue(np.all(np.isnan(clean[45:52])))
         self.assertGreater(np.sum(~np.isnan(clean)), 85)
 
-        # a genuine low note held for 200 ms surrounded by higher speech stays
-        f = np.concatenate([np.full(40, 165.0), np.full(20, 88.0), np.full(40, 165.0)])
+        # a genuine low note held for 500 ms surrounded by higher speech stays
+        f = np.concatenate([np.full(40, 165.0), np.full(50, 88.0), np.full(40, 165.0)])
         clean = pitch.clean_track(f, np.zeros(f.size))
-        self.assertEqual(int(np.sum(clean[~np.isnan(clean)] < 120.0)), 20)
-        self.assertAlmostEqual(float(np.median(clean[40:60])), 88.0, places=3)
+        self.assertEqual(int(np.sum(clean[~np.isnan(clean)] < 120.0)), 50)
+        self.assertAlmostEqual(float(np.median(clean[40:90])), 88.0, places=3)
 
         # 35% rule: 32% off is kept, 36% off is dropped
         f = np.full(60, 170.0)
@@ -172,6 +194,7 @@ class PitchTests(unittest.TestCase):
     def test_short_sample_and_low_voiced_share_warnings(self):
         short = pitch.analyze_pitch(synth_voice(200.0, 2.0, seed=12))
         self.assertEqual(short.warnings, (pitch.SHORT_SAMPLE_NOTE,))
+        self.assertEqual(short.warning_text, pitch.SHORT_SAMPLE_NOTE)
         self.assertIn("short sample: results may vary. try a clip with 20+ seconds of speaking.",
                       short.warnings)
 
@@ -180,18 +203,98 @@ class PitchTests(unittest.TestCase):
         ]))
         self.assertEqual(mostly_empty.warnings,
                          (pitch.SHORT_SAMPLE_NOTE, pitch.LOW_VOICED_SHARE_NOTE))
+        self.assertEqual(mostly_empty.warning_text,
+                         pitch.SHORT_SAMPLE_NOTE + "\n" + pitch.LOW_VOICED_SHARE_NOTE)
         self.assertIn("most of this clip had no detectable voice.", mostly_empty.warnings[1])
 
         long_enough = pitch.analyze_pitch(synth_voice(180.0, 22.0, seed=14))
         self.assertEqual(long_enough.warnings, ())
+        self.assertEqual(long_enough.warning_text, "")
 
     def test_very_short_clip_does_not_crash(self):
         r = pitch.analyze_pitch(synth_voice(210.0, 0.8, seed=15))
         self.assertAlmostEqual(r.median_f0, 210.0, delta=3.0)
+        self.assertLess(r.duration, 2.0)
         self.assertLess(r.voiced_seconds, 5.0)
         self.assertEqual(r.warnings, (pitch.SHORT_SAMPLE_NOTE,))
-        with self.assertRaises(pitch.PitchError):
+        self.assertEqual(r.warning_text, pitch.SHORT_SAMPLE_NOTE)
+        # a short voiced synthetic track survives cleanup intact, while a clip
+        # with no voiced frames cleans to all-NaN without crashing
+        short_track = np.full(120, 205.0)
+        self.assertEqual(int(np.sum(~np.isnan(pitch.clean_track(short_track)))), 120)
+        self.assertTrue(np.all(np.isnan(pitch.clean_track(np.full(1500, np.nan)))))
+        with self.assertRaises(pitch.PitchError) as ctx:
             pitch.analyze_pitch(np.zeros(int(0.5 * SR)))
+        self.assertIn("No voiced speech was detected", str(ctx.exception))
+
+    def test_synthetic_contour_spikes_removed_and_stats_updated(self):
+        raw = contour_track()
+        self.assertEqual(raw.size, 1500)            # ~15 s at 10 ms per frame
+        gaps = ((300, 330), (700, 760), (1100, 1130))
+        for pos, hz in ((150, 80.0), (500, 85.0), (900, 90.0)):
+            raw[pos] = hz
+        clean = pitch.clean_track(raw)
+
+        # the three single-frame spikes are gone, gaps stay gaps
+        self.assertTrue(np.all(np.isnan(clean[[150, 500, 900]])))
+        for start, stop in gaps:
+            self.assertTrue(np.all(np.isnan(clean[start:stop])))
+        self.assertFalse(np.any(clean[~np.isnan(clean)] < 160.0))
+        raw_voiced = int(np.sum(~np.isnan(raw)))
+        clean_voiced = int(np.sum(~np.isnan(clean)))
+        self.assertEqual(raw_voiced - clean_voiced, 3)
+        self.assertEqual(raw_voiced, 1500 - sum(b - a for a, b in gaps))
+
+        before, after = track_stats(raw), track_stats(clean)
+        self.assertEqual(before["min"], 80.0)
+        self.assertGreaterEqual(after["min"], 169.0)
+        self.assertLess(after["min"], 172.0)
+        self.assertGreater(after["p10"], before["p10"])
+        self.assertGreater(before["masculine_pct"], 0.0)
+        self.assertEqual(after["masculine_pct"], 0.0)
+
+    def test_synthetic_contour_keeps_half_second_low_stretch(self):
+        raw = contour_track()
+        raw[100:150] = 120.0                        # 0.5 s steady low stretch
+        clean = pitch.clean_track(raw)
+        low = clean[100:150]
+        self.assertTrue(np.all(~np.isnan(low)))
+        self.assertAlmostEqual(float(np.median(low)), 120.0, delta=0.5)
+        track_median = float(np.median(clean[~np.isnan(clean)]))
+        self.assertGreater(abs(120.0 - track_median) / track_median, 0.35)
+        # no other low frames were dropped or created around the stretch
+        self.assertEqual(int(np.sum(clean[~np.isnan(clean)] < 150.0)), 50)
+
+    def test_short_segments_and_short_outlier_segments_are_dropped(self):
+        nan = np.nan
+        # 50 ms (5 frames) short segment is dropped; 60 ms (6 frames) is kept
+        f = np.concatenate([
+            np.full(10, nan), np.full(5, 200.0), np.full(10, nan),
+            np.full(6, 200.0), np.full(10, nan), np.full(80, 200.0),
+        ])
+        clean = pitch.clean_track(f)
+        self.assertTrue(np.all(np.isnan(clean[:25])))
+        self.assertTrue(np.all(~np.isnan(clean[25:31])))
+        self.assertTrue(np.all(~np.isnan(clean[41:121])))
+
+        # segments under 300 ms far from the track median are dropped;
+        # a 300 ms segment (30 frames) and a 500 ms low stretch are kept
+        parts = [np.full(80, 215.0)]
+        for length in (12, 29, 30, 50):
+            parts += [np.full(10, nan), np.full(length, 100.0)]
+        parts += [np.full(10, nan), np.full(80, 215.0)]
+        f = np.concatenate(parts)
+        clean = pitch.clean_track(f)
+        idx = 80
+        for length in (12, 29, 30, 50):
+            idx += 10
+            seg = clean[idx:idx + length]
+            if length < 30:
+                self.assertTrue(np.all(np.isnan(seg)), length)
+            else:
+                self.assertTrue(np.all(~np.isnan(seg)), length)
+                self.assertAlmostEqual(float(np.median(seg)), 100.0, delta=0.5)
+            idx += length
 
     def test_noise_only_clip_raises_clear_error(self):
         rng = np.random.default_rng(16)
@@ -412,19 +515,20 @@ class RenderTests(unittest.TestCase):
         render.render_report_png(raw_png, warned, filename="short.wav", theme="dark", show_raw=True)
         self.assertEqual(clean_png.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
         self.assertEqual(raw_png.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
-        # the raw overlay changes the image (grey trace + footer note)
+        # the raw overlay changes the image (faint grey trace in the chart)
         self.assertNotEqual(clean_png.read_bytes(), raw_png.read_bytes())
         # the raw bytes renderer used by the web page works in both themes
         for theme in ("dark", "light"):
             data = render.report_png_bytes(warned, filename="short.wav", theme=theme, show_raw=True)
             self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
-        # the default export carries no grey raw overlay
+        # default export and raw view both render cleanly for a plain clip
         plain = pitch.analyze_pitch(synth_voice(190.0, 2.0, seed=24))
         plain_png = self.dir / "plain_plain.png"
         plain_raw = self.dir / "plain_raw.png"
         render.render_report_png(plain_png, plain, filename="plain.wav")
         render.render_report_png(plain_raw, plain, filename="plain.wav", show_raw=True)
-        self.assertNotEqual(plain_png.read_bytes(), plain_raw.read_bytes())
+        self.assertEqual(plain_png.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(plain_raw.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
     def test_long_track_raw_overlay_renders(self):
         long = pitch.analyze_pitch(synth_voice(200.0, 45.0, seed=25))

@@ -28,6 +28,10 @@ REPORT_W, REPORT_H = 1600, 1000
 M = 48                      # outer margin
 TAU = 2.0 * math.pi
 ZONE_KEYS = ("masculine", "androgynous", "feminine")
+WARNING_FONT_SIZE = 12.5    # same size as the stat-card sublabels
+WARNING_LINE_HEIGHT = 17.5  # spacing between warning lines
+WARNING_TOP_GAP = 14.0      # space between the stat cards and the warning block
+WARNING_BOTTOM_GAP = 12.0   # space between the warning block and the chart box
 
 THEMES: dict[str, dict] = {
     "dark": {
@@ -492,21 +496,28 @@ def draw_report(
         draw_text(ctx, x + pad, tile_y + 82, value, 40, color, bold=True, max_width=tile_w - 2 * pad)
         draw_text(ctx, x + pad, tile_y + 110, sub, 12.5, pal["muted"], max_width=tile_w - 2 * pad)
 
-    # Small notes tucked into the gap directly under the stat cards, so the
-    # rest of the report layout does not move when a warning is present.
-    notes = result.warnings
-    if notes:
-        note_y = tile_y + tile_h + 11.5
-        note_w = (REPORT_W - 2 * M) * 0.5 - 12.0
-        draw_text(ctx, M, note_y, notes[0], 11.0, pal["text2"], max_width=note_w)
-        if len(notes) > 1:
-            draw_text(ctx, REPORT_W - M, note_y, notes[1], 11.0, pal["text2"],
-                      align="right", max_width=note_w)
+    # Warning notes: one left-aligned block of text under the stat cards,
+    # wrapped only at the line breaks already in warning_text.  When notes
+    # are present the chart box starts below the whole block (and gets a
+    # little shorter) so the notes never overlap it; with no notes the
+    # layout is unchanged.
+    chart_top = 262.0
+    chart_bottom = 708.0
+    note_lines = result.warning_text.split("\n") if result.warning_text else []
+    if note_lines:
+        note_top = tile_y + tile_h + WARNING_TOP_GAP
+        for i, line in enumerate(note_lines):
+            baseline = note_top + WARNING_FONT_SIZE + i * WARNING_LINE_HEIGHT
+            draw_text(ctx, M, baseline, line, WARNING_FONT_SIZE, pal["text2"],
+                      max_width=REPORT_W - 2 * M)
+        last_baseline = note_top + WARNING_FONT_SIZE + (len(note_lines) - 1) * WARNING_LINE_HEIGHT
+        note_bottom = last_baseline + 4.0  # room for descenders
+        chart_top = note_bottom + WARNING_BOTTOM_GAP
 
     # ===================================================================== #
     #  Main pitch-over-time chart
     # ===================================================================== #
-    cx0, cy0, cw, ch = float(M), 262.0, REPORT_W - 2.0 * M, 446.0
+    cx0, cy0, cw, ch = float(M), chart_top, REPORT_W - 2.0 * M, chart_bottom - chart_top
     _card(ctx, pal, cx0, cy0, cw, ch, 18)
     draw_text(ctx, cx0 + 26, cy0 + 35, "Pitch over time", 17, pal["text"], bold=True)
     draw_text(ctx, cx0 + cw - 26, cy0 + 35, f"median {result.median_f0:.0f} Hz (dashed line)",
@@ -762,9 +773,6 @@ def draw_report(
     #  Footer
     # ===================================================================== #
     draw_text(ctx, M, 978, "Analyzed on this device — nothing was played aloud or uploaded.", 12.5, pal["muted"])
-    draw_text(ctx, REPORT_W / 2.0, 978,
-              "glitches removed · raw track in grey" if show_raw else "glitches removed",
-              11.5, pal["muted"], align="center")
     draw_text(ctx, REPORT_W - M, 978,
               "Pitch is only one part of how a voice is perceived · self-monitoring tool, not a medical diagnosis",
               12.5, pal["muted"], align="right")

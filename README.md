@@ -172,18 +172,20 @@ whose YIN aperiodicity is above 0.20 (less than 80% voicing confidence), and dro
 is more than 35% away from the median of its voiced neighbours within ±10 frames (100 ms each side) or
 within 8% of half or double that median; this octave check runs for up to 4 passes, voiced islands
 shorter than 3 frames are discarded, and a 5-frame median filter then smooths the remaining voiced
-frames. Dropped frames stay as gaps and are never joined by a line, and the median, mean, min, max,
-10th–90th percentile spread, histogram, range percentages and voiced time are all computed from the
-cleaned frames. The zone ranges themselves are unchanged: masculine 80–160 Hz, androgynous 160–180 Hz
-and feminine 180–310 Hz. The report shows a note when voiced time is under 5 seconds or under 30% of the
-clip, and the web page's **Show raw track** switch overlays the uncleaned frames in faint grey (the
-exported PNG uses the cleaned track and carries a small "glitches removed" footer note), with every
-threshold kept as a named constant at the top of `rl_core/pitch.py`.
+frames. After that, any voiced segment shorter than 60 ms is dropped, and any segment shorter than
+300 ms whose median is more than 35% away from the median of the whole cleaned track is dropped too;
+dropped frames stay as gaps and are never joined by a line, and the median, mean, min, max, 10th–90th
+percentile spread, histogram, range percentages and voiced time are all computed from the frames that
+remain. The zone ranges themselves are unchanged: masculine 80–160 Hz, androgynous 160–180 Hz and
+feminine 180–310 Hz. The report shows a single block of warning text under the stat cards when voiced
+time is under 5 seconds or under 30% of the clip, and the web page's **Show raw track** switch overlays
+the uncleaned frames in faint grey while the exported PNG uses the cleaned track, with every threshold
+kept as a named constant at the top of `rl_core/pitch.py`.
 
 - **Pitch tracking** — YIN (de Cheveigné & Kawahara, 2002) in pure numpy: 16 kHz mono, 40 ms integration
   window, 10 ms hop, 75–400 Hz search, CMNDF threshold 0.15, noise/silence gating, confidence and
-  octave-error rejection, and a 5-frame median filter. Steady tones from 80–390 Hz are tracked to
-  within ~0.3 Hz.
+  octave-error rejection, a 5-frame median filter and short-segment cleanup. Steady tones from
+  80–390 Hz are tracked to within ~0.3 Hz.
 - **Decoding & conversion** — `ffmpeg` pipes raw mono samples for analysis (no temp files) and converts
   non-MP3 inputs to 192 kbps MP3 with the video track stripped.
 - **Rendering** — the report is drawn with cairo on a 1600×1000 canvas and written as PNG; the on-screen
